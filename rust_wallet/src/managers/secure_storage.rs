@@ -116,14 +116,18 @@ pub(crate) mod mock_secure_storage {
     use super::*;
     use std::{
         collections::HashMap,
-        sync::{Arc, RwLock},
+        sync::{
+            Arc, RwLock,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     #[derive(Debug, Clone)]
     pub(crate) struct MockSecureStorage {
         data: Arc<RwLock<HashMap<String, Vec<u8>>>>,
         read_failure: bool,
-        write_failure: bool,
+        /// Shared by every clone, like `data`, and switchable mid-test.
+        write_failure: Arc<AtomicBool>,
     }
 
     impl MockSecureStorage {
@@ -131,7 +135,7 @@ pub(crate) mod mock_secure_storage {
             Self {
                 data: Arc::new(RwLock::new(HashMap::new())),
                 read_failure: false,
-                write_failure: false,
+                write_failure: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -139,8 +143,13 @@ pub(crate) mod mock_secure_storage {
             Self {
                 data: Arc::new(RwLock::new(HashMap::new())),
                 read_failure,
-                write_failure,
+                write_failure: Arc::new(AtomicBool::new(write_failure)),
             }
+        }
+
+        /// Makes every later write fail, or succeed again.
+        pub(crate) fn fail_writes(&self, fail: bool) {
+            self.write_failure.store(fail, Ordering::SeqCst);
         }
     }
 
@@ -150,7 +159,7 @@ pub(crate) mod mock_secure_storage {
             key: String,
             data: Option<Vec<u8>>,
         ) -> Result<(), SecureStorageError> {
-            if self.write_failure {
+            if self.write_failure.load(Ordering::SeqCst) {
                 Err(SecureStorageError::WriteFailed("write denied".to_owned()))
             } else {
                 match data {

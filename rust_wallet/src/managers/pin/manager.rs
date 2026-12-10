@@ -226,6 +226,12 @@ where
             .await
     }
 
+    async fn remove_pin_failed_count(&self) -> Result<(), SecureStorageError> {
+        self.secure_storage
+            .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), None)
+            .await
+    }
+
     /// Emits once per PIN exhaustion; [`crate::app::WalletApp`] reacts by
     /// wiping all data.
     pub(crate) fn app_reset_required(&self) -> AppResetRequired {
@@ -253,6 +259,9 @@ where
             let device_secret = self.device_secret().await?;
             SecretContext::new(pin, &device_secret)
         };
+        // A new PIN starts with every attempt. A count left behind by an earlier PIN, which
+        // `delete_pin` could not remove, must not carry over to this one.
+        self.remove_pin_failed_count().await?;
 
         let mut model = pin::Model::default();
         model.secret_context_data = Some(secret_context.to_bytes());
@@ -262,19 +271,30 @@ where
         Ok(())
     }
 
-    /// Removes the PIN, the device secret and the failure counter.
+    /// Removes the PIN, then the device secret and the failure counter.
+    ///
+    /// The PIN record goes first: while it is stored, the device secret is what unlocks it, so
+    /// removing the secret first and then failing to write the record would lock the user out.
+    /// Once the record is gone, the secret and the counter are harmless leftovers: `create`
+    /// reuses the secret and clears the counter. So a failure to remove them is logged, not
+    /// returned, since the PIN the caller asked to delete is deleted.
     pub async fn delete_pin(&self) -> Result<(), WalletError> {
         if self.secret_context.value().is_none() {
             return Err(PinError::DeletePinWhenNoPin.into());
         }
-        self.reset_pin_failed_count().await?;
-        self.remove_device_secret().await?;
 
         let mut model = pin::Model::default();
         model.secret_context_data = None;
         self.repository.write_unique::<pin::Entity>(model).await?;
         let _ = self.secret_context.clone().on_next(None);
         log::info!("PIN deleted");
+
+        if let Err(error) = self.remove_pin_failed_count().await {
+            log::warn!("PIN deleted, but its failure count was left behind: {error}");
+        }
+        if let Err(error) = self.remove_device_secret().await {
+            log::warn!("PIN deleted, but the device secret was left behind: {error}");
+        }
         Ok(())
     }
 
@@ -333,15 +353,83 @@ fn is_pin_set(secret_context: Option<SecretContext>) -> bool {
 mod tests {
     use super::*;
     use crate::managers::{
-        db::DBManager,
+        db::{DBManager, RepositoryError, ResetNotify},
         secure_storage::{SecureStorageError, mock_secure_storage::MockSecureStorage},
     };
+    use sea_orm::{EntityTrait, IntoActiveModel, PrimaryKeyTrait};
 
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     const PIN: &[u8] = b"123456";
     const NEW_PIN: &[u8] = b"654321";
     const WRONG_PIN: &[u8] = b"111111";
+
+    /// A [`DBManager`] whose writes can be made to fail mid-test.
+    #[derive(Clone)]
+    struct FailingWrites {
+        inner: DBManager,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl FailingWrites {
+        fn new(inner: DBManager) -> Self {
+            Self {
+                inner,
+                fail: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn fail_writes(&self, fail: bool) {
+            self.fail.store(fail, Ordering::SeqCst);
+        }
+    }
+
+    impl Repository for FailingWrites {
+        fn read_unique<T>(
+            &self,
+        ) -> impl Future<Output = Result<T::Model, RepositoryError>> + Send + 'static
+        where
+            T: EntityTrait,
+            T::Model: IntoActiveModel<T::ActiveModel> + Default,
+            T::ActiveModel: Send,
+            <T::PrimaryKey as PrimaryKeyTrait>::ValueType: From<u8>,
+        {
+            self.inner.read_unique::<T>()
+        }
+
+        fn write_unique<T>(
+            &self,
+            model: T::Model,
+        ) -> impl Future<Output = Result<(), RepositoryError>> + Send + 'static
+        where
+            T: EntityTrait,
+            T::Model: IntoActiveModel<T::ActiveModel>,
+            T::ActiveModel: Send,
+        {
+            let fail = self.fail.load(Ordering::SeqCst);
+            let write = self.inner.write_unique::<T>(model);
+            async move {
+                if fail {
+                    Err(RepositoryError::IOError(std::io::Error::other(
+                        "write denied",
+                    )))
+                } else {
+                    write.await
+                }
+            }
+        }
+
+        fn reset(&self) -> impl Future<Output = Result<(), RepositoryError>> + Send + 'static {
+            self.inner.reset()
+        }
+
+        fn reset_notify(&self) -> ResetNotify {
+            self.inner.reset_notify()
+        }
+    }
 
     #[tokio::test]
     async fn new_manager_starts_without_pin() {
@@ -443,6 +531,75 @@ mod tests {
         assert!(matches!(
             manager.verify_pin(PIN).await,
             Err(WalletError::PinError(PinError::VerifyPinWhenNoPin))
+        ));
+    }
+
+    #[tokio::test]
+    async fn delete_pin_removes_the_device_secret_and_the_failure_count() {
+        let db = DBManager::new_memory_db().await.unwrap();
+        let secure_storage = MockSecureStorage::new();
+        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
+        manager.create(PIN).await.unwrap();
+        manager.verify_pin(WRONG_PIN).await.unwrap();
+
+        manager.delete_pin().await.unwrap();
+
+        for key in [KEY_NAME_DEVICE_SECRET, KEY_NAME_NUMBER_OF_PIN_FAILED] {
+            assert_eq!(secure_storage.read(key.to_owned()).await.unwrap(), None);
+        }
+    }
+
+    /// The device secret is what unlocks the stored PIN, so it must outlive a failed attempt to
+    /// remove the PIN record: the PIN is still set afterwards and still verifies.
+    #[tokio::test]
+    async fn delete_pin_keeps_the_device_secret_when_the_record_cannot_be_removed() {
+        let db = DBManager::new_memory_db().await.unwrap();
+        let repository = FailingWrites::new(db);
+        let secure_storage = MockSecureStorage::new();
+        let manager = PinManager::new(repository.clone(), secure_storage)
+            .await
+            .unwrap();
+        manager.create(PIN).await.unwrap();
+
+        repository.fail_writes(true);
+        assert!(matches!(
+            manager.delete_pin().await,
+            Err(WalletError::DBError(_))
+        ));
+        repository.fail_writes(false);
+
+        assert!(manager.secret_context.value().is_some());
+        assert!(matches!(
+            manager.verify_pin(PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
+    }
+
+    /// Once the record is gone the PIN is deleted, whatever happens to the leftovers: a new PIN
+    /// reuses the device secret and starts with every attempt.
+    #[tokio::test]
+    async fn delete_pin_succeeds_when_the_leftovers_cannot_be_removed() {
+        let db = DBManager::new_memory_db().await.unwrap();
+        let secure_storage = MockSecureStorage::new();
+        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
+        manager.create(PIN).await.unwrap();
+        for _ in 1..TOTAL_ATTEMPTS {
+            manager.verify_pin(WRONG_PIN).await.unwrap();
+        }
+
+        secure_storage.fail_writes(true);
+        manager.delete_pin().await.unwrap();
+        secure_storage.fail_writes(false);
+        assert!(manager.secret_context.value().is_none());
+
+        manager.create(NEW_PIN).await.unwrap();
+        assert!(matches!(
+            manager.verify_pin(WRONG_PIN).await,
+            Ok(PinAttemptResult::Failed(remaining)) if remaining == TOTAL_ATTEMPTS - 1
+        ));
+        assert!(matches!(
+            manager.verify_pin(NEW_PIN).await,
+            Ok(PinAttemptResult::Success)
         ));
     }
 
