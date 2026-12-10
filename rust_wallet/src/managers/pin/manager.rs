@@ -22,7 +22,7 @@ use std::convert::Infallible;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-/// State-machine violations (e.g. verifying before a PIN exists).
+/// State-machine violations (e.g. verifying before a PIN exists) and unusable stored PIN data.
 #[derive(Error, Debug)]
 pub enum PinError {
     #[error("Create pin when has pin")]
@@ -37,11 +37,10 @@ pub enum PinError {
     #[error("Verify pin when no pin")]
     VerifyPinWhenNoPin,
 
-    #[error("Stored PIN data could not be read")]
-    CorruptedSecretContext,
-
-    #[error("Stored device secret is not 32 bytes")]
-    CorruptedDeviceSecret,
+    /// The stored secret context or device secret cannot be used. Which one is logged where it
+    /// is detected; callers handle both the same way.
+    #[error("Stored PIN data is corrupted")]
+    CorruptedPinData,
 }
 
 /// Outcome of a PIN check.
@@ -122,7 +121,7 @@ where
         let secret_context = match model.secret_context_data {
             Some(value) => Some(SecretContext::from_bytes(&value).ok_or_else(|| {
                 log::error!("Stored PIN data could not be read");
-                PinError::CorruptedSecretContext
+                PinError::CorruptedPinData
             })?),
             None => None,
         };
@@ -143,7 +142,7 @@ where
     /// panics included. Callers keep it in a block that ends right after use.
     ///
     /// A stored value that is not exactly 32 bytes is reported as
-    /// [`PinError::CorruptedDeviceSecret`], never replaced: the stored PIN data is locked under
+    /// [`PinError::CorruptedPinData`], never replaced: the stored PIN data is locked under
     /// the original secret, and a fresh one would lock the user out for good.
     async fn device_secret(&self) -> Result<Zeroizing<DeviceSecret>, WalletError> {
         if let Some(stored) = self
@@ -159,7 +158,7 @@ where
                     stored.len(),
                     device_secret.len()
                 );
-                return Err(PinError::CorruptedDeviceSecret.into());
+                return Err(PinError::CorruptedPinData.into());
             }
             device_secret.copy_from_slice(&stored);
             return Ok(device_secret);
@@ -675,7 +674,7 @@ mod tests {
 
         assert!(matches!(
             manager.verify_pin(PIN).await,
-            Err(WalletError::PinError(PinError::CorruptedDeviceSecret))
+            Err(WalletError::PinError(PinError::CorruptedPinData))
         ));
         assert_eq!(
             secure_storage
@@ -697,7 +696,7 @@ mod tests {
 
         assert!(matches!(
             PinManager::new(db, MockSecureStorage::new()).await,
-            Err(WalletError::PinError(PinError::CorruptedSecretContext))
+            Err(WalletError::PinError(PinError::CorruptedPinData))
         ));
     }
 
