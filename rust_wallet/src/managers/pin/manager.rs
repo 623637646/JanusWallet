@@ -185,12 +185,23 @@ where
     /// Counts one failed attempt and reports how many are left, asking for a full app reset once
     /// there are none.
     async fn handle_pin_failed(&self) -> Result<u8, SecureStorageError> {
-        let failed = self
+        let stored = self
             .secure_storage
             .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
-            .await?
-            .and_then(|mut data| data.pop())
-            .unwrap_or(0);
+            .await?;
+        let failed = match stored.as_deref() {
+            None => 0,
+            Some(&[count]) => count,
+            // The count is one byte. Any other length is fail-closed: read as exhausted, not as
+            // zero, so a damaged counter cannot hand out a fresh set of attempts.
+            Some(other) => {
+                log::error!(
+                    "Stored PIN failure count is {} bytes, expected 1; treating attempts as exhausted",
+                    other.len()
+                );
+                TOTAL_ATTEMPTS
+            }
+        };
         // Saturating and capped: a stored count at the maximum of its type would otherwise wrap
         // back to zero and hand out a fresh set of attempts.
         let failed = failed.saturating_add(1).min(TOTAL_ATTEMPTS);
@@ -623,6 +634,29 @@ mod tests {
                 .unwrap(),
             Some(vec![TOTAL_ATTEMPTS])
         );
+    }
+
+    /// A count of any length but one byte is read as exhausted, never as zero: an empty value
+    /// would otherwise hand out a fresh set of attempts, and a longer one would be read from
+    /// whichever byte happened to be last.
+    #[tokio::test]
+    async fn a_malformed_count_is_read_as_exhausted() {
+        for stored in [vec![], vec![0, 0]] {
+            let db = DBManager::new_memory_db().await.unwrap();
+            let secure_storage = MockSecureStorage::new();
+            let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
+            manager.create(PIN).await.unwrap();
+
+            secure_storage
+                .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), Some(stored))
+                .await
+                .unwrap();
+
+            assert!(matches!(
+                manager.verify_pin(WRONG_PIN).await,
+                Ok(PinAttemptResult::Failed(0))
+            ));
+        }
     }
 
     /// A stored device secret of the wrong length is reported and kept, not replaced: the PIN
