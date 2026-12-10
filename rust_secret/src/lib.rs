@@ -14,9 +14,10 @@
 //! ```
 //! use rust_secret::secret_context::SecretContext;
 //!
-//! let ctx = SecretContext::new(b"123456", b"device-secret");
-//! let ciphertext = ctx.encrypt(b"device-secret", b"hello").unwrap();
-//! assert_eq!(ctx.decrypt(b"123456", b"device-secret", &ciphertext).unwrap().as_slice(), b"hello");
+//! let device_secret = &SecretContext::generate_device_secret();
+//! let ctx = SecretContext::new(b"123456", device_secret);
+//! let ciphertext = ctx.encrypt(device_secret, b"hello").unwrap();
+//! assert_eq!(ctx.decrypt(b"123456", device_secret, &ciphertext).unwrap().as_slice(), b"hello");
 //! ```
 
 #![forbid(unsafe_code)]

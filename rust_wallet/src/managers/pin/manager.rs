@@ -6,7 +6,7 @@ use crate::{
         secure_storage::{SecureStorage, SecureStorageError},
     },
 };
-use rust_secret::secret_context::SecretContext;
+use rust_secret::secret_context::{DeviceSecret, SecretContext};
 use rx_rust::{
     disposable::dispose_on_drop::DisposeOnDrop,
     observable::{ObservableExt, ObservableTypes},
@@ -22,7 +22,7 @@ use std::convert::Infallible;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-/// State-machine violations (e.g. verifying before a PIN exists).
+/// State-machine violations (e.g. verifying before a PIN exists) and unusable stored PIN data.
 #[derive(Error, Debug)]
 pub enum PinError {
     #[error("Create pin when has pin")]
@@ -37,8 +37,10 @@ pub enum PinError {
     #[error("Verify pin when no pin")]
     VerifyPinWhenNoPin,
 
-    #[error("Stored PIN data could not be read")]
-    CorruptedSecretContext,
+    /// The stored secret context or device secret cannot be used. Which one is logged where it
+    /// is detected; callers handle both the same way.
+    #[error("Stored PIN data is corrupted")]
+    CorruptedPinData,
 }
 
 /// Outcome of a PIN check.
@@ -119,7 +121,7 @@ where
         let secret_context = match model.secret_context_data {
             Some(value) => Some(SecretContext::from_bytes(&value).ok_or_else(|| {
                 log::error!("Stored PIN data could not be read");
-                PinError::CorruptedSecretContext
+                PinError::CorruptedPinData
             })?),
             None => None,
         };
@@ -138,15 +140,30 @@ where
     ///
     /// Zeroized on drop, so it is wiped on every path out of the caller, early returns and
     /// panics included. Callers keep it in a block that ends right after use.
-    async fn device_secret(&self) -> Result<Zeroizing<Vec<u8>>, SecureStorageError> {
-        if let Some(device_secret) = self
+    ///
+    /// A stored value that is not exactly 32 bytes is reported as
+    /// [`PinError::CorruptedPinData`], never replaced: the stored PIN data is locked under
+    /// the original secret, and a fresh one would lock the user out for good.
+    async fn device_secret(&self) -> Result<Zeroizing<DeviceSecret>, WalletError> {
+        if let Some(stored) = self
             .secure_storage
             .read(KEY_NAME_DEVICE_SECRET.to_owned())
             .await?
         {
-            return Ok(Zeroizing::new(device_secret));
+            let stored = Zeroizing::new(stored);
+            let mut device_secret = Zeroizing::new(DeviceSecret::default());
+            if stored.len() != device_secret.len() {
+                log::error!(
+                    "Stored device secret is {} bytes, expected {}",
+                    stored.len(),
+                    device_secret.len()
+                );
+                return Err(PinError::CorruptedPinData.into());
+            }
+            device_secret.copy_from_slice(&stored);
+            return Ok(device_secret);
         }
-        let device_secret = Zeroizing::new(SecretContext::generate_device_secret().to_vec());
+        let device_secret = SecretContext::generate_device_secret();
         // The copy handed to secure storage crosses the bridge to the host, which owns it from
         // then on, so it cannot be zeroized here. Every copy Rust keeps is.
         self.secure_storage
@@ -167,12 +184,23 @@ where
     /// Counts one failed attempt and reports how many are left, asking for a full app reset once
     /// there are none.
     async fn handle_pin_failed(&self) -> Result<u8, SecureStorageError> {
-        let failed = self
+        let stored = self
             .secure_storage
             .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
-            .await?
-            .and_then(|mut data| data.pop())
-            .unwrap_or(0);
+            .await?;
+        let failed = match stored.as_deref() {
+            None => 0,
+            Some(&[count]) => count,
+            // The count is one byte. Any other length is fail-closed: read as exhausted, not as
+            // zero, so a damaged counter cannot hand out a fresh set of attempts.
+            Some(other) => {
+                log::error!(
+                    "Stored PIN failure count is {} bytes, expected 1; treating attempts as exhausted",
+                    other.len()
+                );
+                TOTAL_ATTEMPTS
+            }
+        };
         // Saturating and capped: a stored count at the maximum of its type would otherwise wrap
         // back to zero and hand out a fresh set of attempts.
         let failed = failed.saturating_add(1).min(TOTAL_ATTEMPTS);
@@ -607,6 +635,56 @@ mod tests {
         );
     }
 
+    /// A count of any length but one byte is read as exhausted, never as zero: an empty value
+    /// would otherwise hand out a fresh set of attempts, and a longer one would be read from
+    /// whichever byte happened to be last.
+    #[tokio::test]
+    async fn a_malformed_count_is_read_as_exhausted() {
+        for stored in [vec![], vec![0, 0]] {
+            let db = DBManager::new_memory_db().await.unwrap();
+            let secure_storage = MockSecureStorage::new();
+            let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
+            manager.create(PIN).await.unwrap();
+
+            secure_storage
+                .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), Some(stored))
+                .await
+                .unwrap();
+
+            assert!(matches!(
+                manager.verify_pin(WRONG_PIN).await,
+                Ok(PinAttemptResult::Failed(0))
+            ));
+        }
+    }
+
+    /// A stored device secret of the wrong length is reported and kept, not replaced: the PIN
+    /// data is locked under it, so a fresh secret would lock the user out for good.
+    #[tokio::test]
+    async fn a_device_secret_of_the_wrong_length_is_reported() {
+        let db = DBManager::new_memory_db().await.unwrap();
+        let secure_storage = MockSecureStorage::new();
+        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
+        manager.create(PIN).await.unwrap();
+
+        secure_storage
+            .write(KEY_NAME_DEVICE_SECRET.to_owned(), Some(vec![0x11; 31]))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            manager.verify_pin(PIN).await,
+            Err(WalletError::PinError(PinError::CorruptedPinData))
+        ));
+        assert_eq!(
+            secure_storage
+                .read(KEY_NAME_DEVICE_SECRET.to_owned())
+                .await
+                .unwrap(),
+            Some(vec![0x11; 31])
+        );
+    }
+
     /// Stored PIN data that cannot be read is reported, not asserted: a panic would happen on
     /// every start, and treating it as "no PIN set" would drop the protection.
     #[tokio::test]
@@ -618,7 +696,7 @@ mod tests {
 
         assert!(matches!(
             PinManager::new(db, MockSecureStorage::new()).await,
-            Err(WalletError::PinError(PinError::CorruptedSecretContext))
+            Err(WalletError::PinError(PinError::CorruptedPinData))
         ));
     }
 
