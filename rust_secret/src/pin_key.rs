@@ -1,4 +1,4 @@
-use crate::symmetric::AesKey;
+use crate::{secret_context::DeviceSecret, symmetric::AesKey};
 use argon2::{Algorithm, Argon2, Params, Version};
 use zeroize::Zeroizing;
 
@@ -13,7 +13,7 @@ const ARGON2_P_COST: u32 = 1;
 pub(crate) type Salt = [u8; 16];
 
 /// Argon2id with the pinned parameters, keyed by `device_secret`.
-fn argon2(device_secret: &[u8]) -> Argon2<'_> {
+fn argon2(device_secret: &DeviceSecret) -> Argon2<'_> {
     let params = Params::new(
         ARGON2_M_COST_KIB,
         ARGON2_T_COST,
@@ -22,20 +22,23 @@ fn argon2(device_secret: &[u8]) -> Argon2<'_> {
     )
     .expect("argon2 params are valid");
     Argon2::new_with_secret(device_secret, Algorithm::Argon2id, Version::V0x13, params)
-        .expect("a device secret is far shorter than Argon2's 4 GiB secret limit")
+        .expect("a 32-byte secret is within Argon2's 4 GiB secret limit")
 }
 
 /// Derives a 32-byte key from `pin` with Argon2id, keyed by `device_secret`.
 ///
 /// The device secret goes in as Argon2's secret value `K` (RFC 9106 §3.1), the
 /// input made for a key kept apart from the password, instead of being
-/// concatenated onto the PIN: the two inputs stay separate, so no split of
-/// one byte string into PIN and device secret can stand for another.
+/// concatenated onto the PIN: the two inputs stay separate.
 ///
 /// The result is deterministic for the same inputs and salt, and is zeroized
 /// on drop. Both `pin` and `device_secret` are required to reproduce the key,
 /// so a stolen database alone cannot be brute-forced offline.
-pub(crate) fn derive_pin_key(pin: &[u8], device_secret: &[u8], salt: &Salt) -> Zeroizing<AesKey> {
+pub(crate) fn derive_pin_key(
+    pin: &[u8],
+    device_secret: &DeviceSecret,
+    salt: &Salt,
+) -> Zeroizing<AesKey> {
     let mut output = Zeroizing::new(AesKey::default());
 
     argon2(device_secret)
@@ -52,11 +55,11 @@ mod tests {
     #[test]
     fn test_derive_pin_key_consistency() {
         let pin = b"123456";
-        let device_secret = b"my_secret_device_id";
+        let device_secret = [0x11u8; 32];
         let salt: Salt = [1u8; _];
 
-        let key1 = derive_pin_key(pin, device_secret, &salt);
-        let key2 = derive_pin_key(pin, device_secret, &salt);
+        let key1 = derive_pin_key(pin, &device_secret, &salt);
+        let key2 = derive_pin_key(pin, &device_secret, &salt);
 
         assert_eq!(key1, key2);
     }
@@ -106,20 +109,11 @@ mod tests {
     }
 
     #[test]
-    fn test_derive_pin_key_does_not_concatenate() {
-        // With `pin || device_secret` as the password these two would collide.
-        let salt: Salt = [1u8; _];
-        let key1 = derive_pin_key(b"1234", b"56secret", &salt);
-        let key2 = derive_pin_key(b"123456", b"secret", &salt);
-        assert_ne!(key1, key2);
-    }
-
-    #[test]
     fn test_derive_pin_key_variation() {
         let pin1 = b"123456";
         let pin2 = b"654321";
-        let device_secret1 = b"secret1";
-        let device_secret2 = b"secret2";
+        let device_secret1 = &[0x11u8; 32];
+        let device_secret2 = &[0x22u8; 32];
         let salt1: Salt = [1u8; _];
         let salt2: Salt = [2u8; _];
 

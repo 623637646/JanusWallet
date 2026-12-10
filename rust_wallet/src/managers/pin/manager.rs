@@ -6,7 +6,7 @@ use crate::{
         secure_storage::{SecureStorage, SecureStorageError},
     },
 };
-use rust_secret::secret_context::SecretContext;
+use rust_secret::secret_context::{DeviceSecret, SecretContext};
 use rx_rust::{
     disposable::dispose_on_drop::DisposeOnDrop,
     observable::{ObservableExt, ObservableTypes},
@@ -39,6 +39,9 @@ pub enum PinError {
 
     #[error("Stored PIN data could not be read")]
     CorruptedSecretContext,
+
+    #[error("Stored device secret is not 32 bytes")]
+    CorruptedDeviceSecret,
 }
 
 /// Outcome of a PIN check.
@@ -138,15 +141,30 @@ where
     ///
     /// Zeroized on drop, so it is wiped on every path out of the caller, early returns and
     /// panics included. Callers keep it in a block that ends right after use.
-    async fn device_secret(&self) -> Result<Zeroizing<Vec<u8>>, SecureStorageError> {
-        if let Some(device_secret) = self
+    ///
+    /// A stored value that is not exactly 32 bytes is reported as
+    /// [`PinError::CorruptedDeviceSecret`], never replaced: the stored PIN data is locked under
+    /// the original secret, and a fresh one would lock the user out for good.
+    async fn device_secret(&self) -> Result<Zeroizing<DeviceSecret>, WalletError> {
+        if let Some(stored) = self
             .secure_storage
             .read(KEY_NAME_DEVICE_SECRET.to_owned())
             .await?
         {
-            return Ok(Zeroizing::new(device_secret));
+            let stored = Zeroizing::new(stored);
+            let mut device_secret = Zeroizing::new(DeviceSecret::default());
+            if stored.len() != device_secret.len() {
+                log::error!(
+                    "Stored device secret is {} bytes, expected {}",
+                    stored.len(),
+                    device_secret.len()
+                );
+                return Err(PinError::CorruptedDeviceSecret.into());
+            }
+            device_secret.copy_from_slice(&stored);
+            return Ok(device_secret);
         }
-        let device_secret = Zeroizing::new(SecretContext::generate_device_secret().to_vec());
+        let device_secret = SecretContext::generate_device_secret();
         // The copy handed to secure storage crosses the bridge to the host, which owns it from
         // then on, so it cannot be zeroized here. Every copy Rust keeps is.
         self.secure_storage
@@ -604,6 +622,33 @@ mod tests {
                 .await
                 .unwrap(),
             Some(vec![TOTAL_ATTEMPTS])
+        );
+    }
+
+    /// A stored device secret of the wrong length is reported and kept, not replaced: the PIN
+    /// data is locked under it, so a fresh secret would lock the user out for good.
+    #[tokio::test]
+    async fn a_device_secret_of_the_wrong_length_is_reported() {
+        let db = DBManager::new_memory_db().await.unwrap();
+        let secure_storage = MockSecureStorage::new();
+        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
+        manager.create(PIN).await.unwrap();
+
+        secure_storage
+            .write(KEY_NAME_DEVICE_SECRET.to_owned(), Some(vec![0x11; 31]))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            manager.verify_pin(PIN).await,
+            Err(WalletError::PinError(PinError::CorruptedDeviceSecret))
+        ));
+        assert_eq!(
+            secure_storage
+                .read(KEY_NAME_DEVICE_SECRET.to_owned())
+                .await
+                .unwrap(),
+            Some(vec![0x11; 31])
         );
     }
 
