@@ -198,11 +198,6 @@ impl WalletApp {
         self.pin_manager.create(&mut self.secure_storage, pin).await
     }
 
-    /// Removes the PIN. Fails if none is set.
-    pub async fn delete_pin(&mut self) -> Result<(), WalletError> {
-        self.pin_manager.delete_pin(&mut self.secure_storage).await
-    }
-
     /// Replaces the PIN. A wrong `old_pin` counts as a failed attempt; the last one resets the
     /// app before this returns.
     pub async fn update_pin(

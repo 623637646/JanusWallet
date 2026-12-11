@@ -49,12 +49,6 @@ impl Context {
         Ok(())
     }
 
-    /// Removes the PIN. Throws if none is set.
-    pub async fn delete_pin(&mut self) -> anyhow::Result<()> {
-        self.wallet_app.delete_pin().await?;
-        Ok(())
-    }
-
     /// Replaces the PIN; a wrong `old_pin` counts as a failed attempt, and the last one resets
     /// the app before this returns.
     pub async fn update_pin(

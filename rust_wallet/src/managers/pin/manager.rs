@@ -74,6 +74,10 @@ pub(crate) const TOTAL_ATTEMPTS: u8 = 3;
 /// not a repair. A secure storage that cannot be *read* is not that: it may only be locked or
 /// busy, so the error is returned and nothing is reset.
 ///
+/// There is no way to remove the PIN on its own. It locks the key to everything it protects, so
+/// removing it would leave that data unreadable but still stored: it goes only with that data,
+/// in a full app reset.
+///
 /// After `TOTAL_ATTEMPTS` (3) consecutive failures the attempt reports `Failed(0)`, and
 /// [`crate::app::WalletApp`] resets the app. Once the count is used up, no PIN is checked again
 /// until a reset succeeds.
@@ -141,36 +145,13 @@ impl PinManager {
             return Err(PinStatusError(status).into());
         }
         let secret_context = SecretContext::new(pin);
-        // A new PIN starts with every attempt. A count left behind by an earlier PIN, which
-        // `delete_pin` could not remove, must not carry over to this one. Cleared first, so a
+        // A new PIN starts with every attempt. With no PIN set no count should be stored, but
+        // one that is belongs to no PIN and must not carry over to this one. Cleared first, so a
         // failure leaves no PIN rather than a PIN with attempts it never used.
         remove_pin_failed_count(secure_storage).await?;
         write_record(secure_storage, &secret_context).await?;
         self.record.set(PinRecord::Valid(secret_context));
         log::info!("PIN created");
-        Ok(())
-    }
-
-    /// Removes the PIN, then the failure counter.
-    ///
-    /// Once the record is gone the PIN is deleted, and a count left behind is harmless: `create`
-    /// clears it. So a failure to remove the count is logged, not returned.
-    pub(crate) async fn delete_pin(
-        &mut self,
-        secure_storage: &mut impl SecureStorage,
-    ) -> Result<(), WalletError> {
-        // Only checked: a corrupted record is the reset's to remove, not this one's.
-        let _ = self.secret_context()?;
-
-        secure_storage
-            .write(KEY_NAME_PIN_RECORD.to_owned(), None)
-            .await?;
-        self.record.set(PinRecord::Missing);
-        log::info!("PIN deleted");
-
-        if let Err(error) = remove_pin_failed_count(secure_storage).await {
-            log::warn!("PIN deleted, but its failure count was left behind: {error}");
-        }
         Ok(())
     }
 
@@ -350,10 +331,6 @@ mod tests {
             self.manager.create(&mut self.secure_storage, pin).await
         }
 
-        async fn delete_pin(&mut self) -> Result<(), WalletError> {
-            self.manager.delete_pin(&mut self.secure_storage).await
-        }
-
         async fn update_pin(
             &mut self,
             old_pin: &[u8],
@@ -398,7 +375,7 @@ mod tests {
     }
 
     /// The status is derived from the record rather than kept beside it, so this covers every
-    /// way it changes: loaded at startup, a PIN created, a PIN deleted, and a full app reset.
+    /// way it changes: loaded at startup, a PIN created, a PIN updated, and a full app reset.
     #[tokio::test]
     async fn pin_status_follows_the_record() {
         let mut f = Fixture::new().await;
@@ -419,15 +396,13 @@ mod tests {
             [PinStatus::NotSet, PinStatus::Enabled]
         );
 
-        f.delete_pin().await.unwrap();
-        f.create(PIN).await.unwrap();
+        f.update_pin(PIN, NEW_PIN).await.unwrap();
         f.manager.reset_to_default();
         assert_eq!(
             *seen.lock().unwrap(),
             [
                 PinStatus::NotSet,
                 PinStatus::Enabled,
-                PinStatus::NotSet,
                 PinStatus::Enabled,
                 PinStatus::NotSet
             ]
@@ -516,86 +491,6 @@ mod tests {
         assert!(matches!(
             f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
-        ));
-    }
-
-    #[tokio::test]
-    async fn delete_pin_removes_the_record_and_the_failure_count() {
-        let mut f = Fixture::new().await;
-        f.create(PIN).await.unwrap();
-        f.verify_pin(WRONG_PIN).await.unwrap();
-
-        f.delete_pin().await.unwrap();
-
-        assert_eq!(f.status(), PinStatus::NotSet);
-        for key in [KEY_NAME_PIN_RECORD, KEY_NAME_NUMBER_OF_PIN_FAILED] {
-            assert_eq!(f.stored(key).await, None);
-        }
-        assert!(matches!(
-            f.verify_pin(PIN).await,
-            Err(WalletError::PinStatusError(PinStatusError(
-                PinStatus::NotSet
-            )))
-        ));
-    }
-
-    /// A record that could not be removed is still the PIN: it is still set and still verifies.
-    #[tokio::test]
-    async fn delete_pin_keeps_the_pin_when_the_record_cannot_be_removed() {
-        let mut f = Fixture::new().await;
-        f.create(PIN).await.unwrap();
-
-        f.secure_storage.fail_writes_to(KEY_NAME_PIN_RECORD, true);
-        assert!(matches!(
-            f.delete_pin().await,
-            Err(WalletError::SecureStorageError(_))
-        ));
-        f.secure_storage.fail_writes_to(KEY_NAME_PIN_RECORD, false);
-
-        assert_eq!(f.status(), PinStatus::Enabled);
-        assert!(matches!(
-            f.verify_pin(PIN).await,
-            Ok(PinAttemptResult::Success)
-        ));
-    }
-
-    /// Once the record is gone the PIN is deleted, whatever happens to the count: a new PIN
-    /// starts with every attempt.
-    #[tokio::test]
-    async fn delete_pin_succeeds_when_the_count_cannot_be_removed() {
-        let mut f = Fixture::new().await;
-        f.create(PIN).await.unwrap();
-        for _ in 1..TOTAL_ATTEMPTS {
-            f.verify_pin(WRONG_PIN).await.unwrap();
-        }
-
-        f.secure_storage
-            .fail_writes_to(KEY_NAME_NUMBER_OF_PIN_FAILED, true);
-        f.delete_pin().await.unwrap();
-        f.secure_storage
-            .fail_writes_to(KEY_NAME_NUMBER_OF_PIN_FAILED, false);
-        assert_eq!(f.status(), PinStatus::NotSet);
-
-        f.create(NEW_PIN).await.unwrap();
-        assert!(matches!(
-            f.verify_pin(WRONG_PIN).await,
-            Ok(PinAttemptResult::Failed(remaining)) if remaining == TOTAL_ATTEMPTS - 1
-        ));
-        assert!(matches!(
-            f.verify_pin(NEW_PIN).await,
-            Ok(PinAttemptResult::Success)
-        ));
-    }
-
-    #[tokio::test]
-    async fn delete_pin_fails_when_pin_does_not_exist() {
-        let mut f = Fixture::new().await;
-
-        assert!(matches!(
-            f.delete_pin().await,
-            Err(WalletError::PinStatusError(PinStatusError(
-                PinStatus::NotSet
-            )))
         ));
     }
 
@@ -721,12 +616,6 @@ mod tests {
         }
         assert!(matches!(
             f.create(PIN).await,
-            Err(WalletError::PinStatusError(PinStatusError(
-                PinStatus::Corrupted
-            )))
-        ));
-        assert!(matches!(
-            f.delete_pin().await,
             Err(WalletError::PinStatusError(PinStatusError(
                 PinStatus::Corrupted
             )))
