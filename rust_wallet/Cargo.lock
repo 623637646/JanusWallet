@@ -2181,7 +2181,6 @@ dependencies = [
  "argon2",
  "getrandom 0.4.3",
  "hkdf",
- "hmac",
  "postcard",
  "serde",
  "sha2",

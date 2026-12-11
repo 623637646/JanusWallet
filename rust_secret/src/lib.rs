@@ -29,3 +29,10 @@ pub(crate) mod pin_key;
 pub(crate) mod random;
 pub mod secret_context;
 pub(crate) mod symmetric;
+
+// HKDF's HMAC keeps its key in two SHA-256 states, which only sha2's `zeroize` feature wipes on
+// drop (see Cargo.toml). This fails to compile if the feature is ever dropped.
+const _: () = {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    let _ = assert_zeroize_on_drop::<sha2::Sha256>;
+};
