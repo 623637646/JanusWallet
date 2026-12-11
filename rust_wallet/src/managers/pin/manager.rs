@@ -82,6 +82,18 @@ pub(crate) const TOTAL_ATTEMPTS: u8 = 3;
 /// [`crate::app::WalletApp`] resets the app. Once the count is used up, no PIN is checked again
 /// until a reset succeeds.
 ///
+/// # Known limit: offline guessing
+///
+/// The attempt limit is enforced by this code, not by hardware. Whoever copies the PIN record
+/// out of secure storage (a jailbroken or rooted device, a forensic image of an unlocked one) can
+/// try every 6-digit PIN offline, with no limit: at the pinned Argon2id cost, hours to days of
+/// work. Only a key the OS holds in hardware and rate-limits itself (Secure Enclave, Android
+/// Keystore/StrongBox with user authentication), wrapping the record, would close that.
+///
+/// Deliberately not done: it matters only once the device itself is compromised, while it costs
+/// a native plugin per platform, and such a key can be invalidated by the OS (a biometric or
+/// passcode change), which would strand the record as [`PinStatus::Corrupted`].
+///
 /// Owned by `WalletApp`, which lends it secure storage on every call. Every method that changes
 /// PIN state takes `&mut self`, so two of them can never interleave. Use it through `WalletApp`'s
 /// PIN methods, such as [`WalletApp::verify_pin`](crate::app::WalletApp::verify_pin).
