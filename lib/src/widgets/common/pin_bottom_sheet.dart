@@ -23,7 +23,7 @@ enum PinStep {
   verifyEnterCurrent,
 }
 
-/// 6-digit PIN entry sheet with a custom keypad.
+/// PIN entry sheet with a custom keypad, [pinLength] digits long.
 ///
 /// Talks to the Rust core directly, shows remaining attempts on failure and
 /// dismisses itself when the attempt limit wipes the app.
@@ -68,6 +68,9 @@ class PinBottomSheet extends ConsumerStatefulWidget {
 
 class _PinBottomSheetState extends ConsumerState<PinBottomSheet> {
   late PinStep _step;
+
+  /// How many digits a PIN has, as Rust enforces it.
+  final int _pinLength = pinLength();
   final List<int> _firstPin = [];
   final List<int> _oldPin = [];
   final List<int> _currentInput = [];
@@ -97,11 +100,11 @@ class _PinBottomSheetState extends ConsumerState<PinBottomSheet> {
 
   void _onKeyTap(int digit) {
     if (_isProcessing) return;
-    if (_currentInput.length < 6) {
+    if (_currentInput.length < _pinLength) {
       setState(() {
         _currentInput.add(digit);
       });
-      if (_currentInput.length == 6) {
+      if (_currentInput.length == _pinLength) {
         _onSubmit();
       }
     }
@@ -306,7 +309,7 @@ class _PinBottomSheetState extends ConsumerState<PinBottomSheet> {
     final tokens = DesignTheme.of(context);
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
-      children: List.generate(6, (index) {
+      children: List.generate(_pinLength, (index) {
         final isActive = index < _currentInput.length;
         return AnimatedContainer(
           duration: const Duration(milliseconds: 150),

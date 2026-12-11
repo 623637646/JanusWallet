@@ -8,7 +8,8 @@ import 'localized_text.dart';
 import 'toast.dart';
 
 /// Full wallet reset behind a confirmation dialog, for every screen that
-/// offers one.
+/// offers one. It asks for no PIN, on purpose; `WalletApp::reset_app` in
+/// Rust says why.
 ///
 /// ```dart
 /// await ResetWalletDialog.confirmAndReset(context, ref);

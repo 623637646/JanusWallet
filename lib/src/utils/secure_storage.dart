@@ -27,9 +27,9 @@ class SecureStorageManager {
       synchronizable: false,
     ),
 
-    // Never wipe on error: an unreadable entry (OS upgrade, backup restore,
-    // damaged Keystore) must surface as an error, not as a silently erased
-    // store. Erasing loses the PIN record and with it the key to everything
+    // Never wipe on error: an unreadable entry (OS upgrade, a restore from a
+    // backup made before the app opted out of backups, damaged Keystore) must
+    // surface as an error, not as a silently erased store. Erasing loses the PIN record and with it the key to everything
     // it protects, while Rust answers a read error with a reset screen that
     // also offers a retry, and resets only if the user confirms. Read and
     // write failures reach Rust through the closures below.

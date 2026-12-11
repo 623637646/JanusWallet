@@ -44,3 +44,6 @@ reset-required-message = The data protecting this wallet on this device can't be
 reset-required-retry = Retry
 reset-required-retry-failed = Still can't read the data.
 reset-required-reset = Reset wallet
+bootstrap-error-title = The app couldn't start
+bootstrap-error-message = The wallet data on this device couldn't be opened. Try again; if it keeps failing, restart the device and try again.
+bootstrap-error-retry = Retry

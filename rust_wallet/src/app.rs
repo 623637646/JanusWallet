@@ -212,14 +212,14 @@ impl WalletApp {
     /// ```no_run
     /// # use rust_wallet::{app::WalletApp, managers::pin::manager::PinAttemptResult};
     /// # async fn example(app: &mut WalletApp) -> Result<(), rust_wallet::error::WalletError> {
-    /// app.create_pin(b"123456").await?;
+    /// app.create_pin(&[1, 2, 3, 4, 5, 6]).await?;
     ///
-    /// match app.verify_pin(b"000000").await? {
+    /// match app.verify_pin(&[0, 0, 0, 0, 0, 0]).await? {
     ///     PinAttemptResult::Success => println!("unlocked"),
     ///     PinAttemptResult::Failed(left) => println!("{left} attempts left"),
     /// }
     ///
-    /// app.update_pin(b"123456", b"654321").await?;
+    /// app.update_pin(&[1, 2, 3, 4, 5, 6], &[6, 5, 4, 3, 2, 1]).await?;
     /// # Ok(()) }
     /// ```
     pub async fn create_pin(&mut self, pin: &[u8]) -> Result<(), WalletError> {
@@ -277,6 +277,12 @@ impl WalletApp {
     /// Secure storage goes first, in one call: it holds the PIN record, which locks the key to
     /// everything the database keeps encrypted. Once it is gone, that data is unreadable even if
     /// wiping the database then fails, and a later reset finishes the job.
+    ///
+    /// It asks for no PIN, on purpose. A reset only destroys: it reveals nothing and signs
+    /// nothing, and the recovery phrase brings the wallet back, so the PIN would protect nothing
+    /// here. And it must stay open to whoever has lost the PIN, or whose PIN record cannot be
+    /// read, since a reset is their only way out. The cost, accepted: anyone holding the unlocked
+    /// phone can wipe the wallet.
     pub async fn reset_app(&mut self) -> Result<(), WalletError> {
         log::warn!("Resetting the app: clearing secure storage and the database");
         self.secure_storage.clean().await?;
@@ -304,8 +310,8 @@ mod tests {
         },
     };
 
-    const PIN: &[u8] = b"123456";
-    const WRONG_PIN: &[u8] = b"111111";
+    const PIN: &[u8] = &[1, 2, 3, 4, 5, 6];
+    const WRONG_PIN: &[u8] = &[1, 1, 1, 1, 1, 1];
 
     /// Secure storage for the tests: its entries, and switches that make every read, or every
     /// clean, fail.

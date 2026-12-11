@@ -2,6 +2,7 @@ use crate::api::context::Context;
 use crate::utils::bridge_helper::{bridge_state_stream, BridgeSubscription};
 use crate::utils::never::BridgeNever;
 use flutter_rust_bridge::{frb, DartFnFuture};
+use rust_wallet::managers::pin::manager::PIN_LENGTH;
 pub use rust_wallet::managers::pin::manager::{PinAttemptResult, PinStatus};
 use zeroize::Zeroizing;
 
@@ -24,6 +25,17 @@ pub enum _PinStatus {
     Unreadable,
 }
 
+/// How many digits a PIN has. Rust refuses any other length, so the keypad takes its length
+/// from here rather than from a number of its own.
+///
+/// ```dart
+/// final length = pinLength();
+/// ```
+#[frb(sync)]
+pub fn pin_length() -> u32 {
+    PIN_LENGTH as u32
+}
+
 // PINs arrive as owned `Vec<u8>`, not `&[u8]`: the bridge decodes each argument into a buffer
 // of its own, and taking it by value is the only way to wrap that buffer in `Zeroizing` so it is
 // wiped once the call ends. The bridge's own transfer buffer is out of reach either way.
@@ -43,7 +55,11 @@ impl Context {
         Ok(())
     }
 
-    /// Sets the initial PIN. `pin` is the raw digit list (e.g. `[1,2,3,4,5,6]`).
+    /// Sets the initial PIN. `pin` is the raw digit list (e.g. `[1,2,3,4,5,6]`): [`pin_length`]
+    /// digits, each 0 to 9. Any other PIN is a bug in the caller: Rust panics, which reaches Dart as
+    /// a `PanicException`, before anything is stored or counted. The same holds for every PIN
+    /// below.
+    ///
     /// Throws if a PIN already exists.
     ///
     /// ```dart

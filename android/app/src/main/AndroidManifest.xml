@@ -1,8 +1,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- No backup and no device-to-device transfer of app data: the wallet moves to a new device
+         only through its recovery phrase. A copy of the database without the Keystore key that
+         secure storage is encrypted under cannot be opened, and would only leave the new device in
+         a state the app has to reset. allowBackup="false" stops both up to Android 11; from
+         Android 12 it stops only cloud backup, so the extraction rules exclude everything from
+         device transfer as well. -->
     <application
         android:label="Janus Wallet"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules">
         <activity
             android:name=".MainActivity"
             android:exported="true"

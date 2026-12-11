@@ -60,6 +60,15 @@ pub type PinStatusObservable =
 pub(crate) const KEY_NAME_PIN_RECORD: &str = "pin_record";
 const KEY_NAME_NUMBER_OF_PIN_FAILED: &str = "number_of_pin_failed";
 
+/// How many digits a PIN has. The attempt limit and the Argon2id cost are set for this many: a
+/// shorter PIN would fall to far fewer guesses than they assume.
+///
+/// Every PIN passed in is this many bytes, each a digit's value 0 to 9 (not its ASCII character:
+/// the keypad hands the digits over as numbers). Any other PIN panics: only a bug in the caller
+/// produces one, so it is not an error for the UI to handle, but neither may it be stored or
+/// counted as an attempt. The panic comes before anything is read or written.
+pub const PIN_LENGTH: usize = 6;
+
 /// How many failed PIN attempts in a row trigger a full app reset.
 pub(crate) const TOTAL_ATTEMPTS: u8 = 3;
 
@@ -81,8 +90,11 @@ pub(crate) const TOTAL_ATTEMPTS: u8 = 3;
 /// # Data encrypted under the PIN
 ///
 /// Data encrypted to the [`SecretContext`] lives in the database, the PIN record in secure
-/// storage, and the two can part: secure storage lost to a restore on a new device, a reset that
-/// stopped halfway. The rules that keep that from going unnoticed, for when such data exists:
+/// storage, and the two can part: a reset that stopped halfway, or a database copied to another
+/// device without its secure storage. The app keeps its data out of backups and device transfers
+/// (the Android manifest, `AppDelegate.swift` on iOS), so that takes a copy made some other way,
+/// such as a backup from before the app opted out. The rules that keep a parting from going
+/// unnoticed, for when such data exists:
 ///
 /// - **Encrypted data needs a PIN record.** While the database holds data encrypted under the
 ///   PIN, a missing record is not [`PinStatus::NotSet`] but lost data, and the app asks for a
@@ -177,11 +189,16 @@ impl PinManager {
     }
 
     /// Sets the initial PIN. A [`PinStatusError`] unless the status is [`PinStatus::NotSet`].
+    ///
+    /// # Panics
+    ///
+    /// If `pin` is not [`PIN_LENGTH`] digits.
     pub(crate) async fn create(
         &mut self,
         secure_storage: &mut impl SecureStorage,
         pin: &[u8],
     ) -> Result<(), WalletError> {
+        assert_pin_format(pin);
         let status = self.status();
         if status != PinStatus::NotSet {
             return Err(PinStatusError(status).into());
@@ -198,12 +215,18 @@ impl PinManager {
     }
 
     /// Replaces the PIN. A wrong `old_pin` counts as a failed attempt.
+    ///
+    /// # Panics
+    ///
+    /// If `old_pin` or `new_pin` is not [`PIN_LENGTH`] digits.
     pub(crate) async fn update_pin(
         &mut self,
         secure_storage: &mut impl SecureStorage,
         old_pin: &[u8],
         new_pin: &[u8],
     ) -> Result<PinAttemptResult, WalletError> {
+        assert_pin_format(old_pin);
+        assert_pin_format(new_pin);
         let secret_context = self.secret_context()?;
         if attempts_exhausted(secure_storage).await? {
             return Ok(PinAttemptResult::Failed(0));
@@ -227,11 +250,16 @@ impl PinManager {
     ///
     /// `&mut self` although the PIN itself does not change: a check reads and writes the failure
     /// counter, so it must not interleave with any other PIN operation either.
+    ///
+    /// # Panics
+    ///
+    /// If `pin` is not [`PIN_LENGTH`] digits.
     pub(crate) async fn verify_pin(
         &mut self,
         secure_storage: &mut impl SecureStorage,
         pin: &[u8],
     ) -> Result<PinAttemptResult, WalletError> {
+        assert_pin_format(pin);
         let secret_context = self.secret_context()?;
         if attempts_exhausted(secure_storage).await? {
             return Ok(PinAttemptResult::Failed(0));
@@ -245,6 +273,17 @@ impl PinManager {
             ))
         }
     }
+}
+
+/// Panics unless `pin` is [`PIN_LENGTH`] digits, each 0 to 9; see [`PIN_LENGTH`].
+///
+/// `assert!`, not `debug_assert!`: a release build must not store a malformed PIN either. The
+/// message names the rule, never the PIN, since a panic is logged.
+fn assert_pin_format(pin: &[u8]) {
+    assert!(
+        pin.len() == PIN_LENGTH && pin.iter().all(|&digit| digit <= 9),
+        "a PIN must be {PIN_LENGTH} digits, each 0 to 9"
+    );
 }
 
 /// Reads and decodes the PIN record; [`PinRecord::Unreadable`], logged, if either fails.
@@ -361,11 +400,21 @@ fn pin_status(record: PinRecord) -> PinStatus {
 mod tests {
     use super::*;
     use crate::storage::secure_storage::mock_secure_storage::MockSecureStorage;
+    use futures::FutureExt;
+    use std::panic::AssertUnwindSafe;
     use std::sync::{Arc, Mutex};
 
-    const PIN: &[u8] = b"123456";
-    const NEW_PIN: &[u8] = b"654321";
-    const WRONG_PIN: &[u8] = b"111111";
+    const PIN: &[u8] = &[1, 2, 3, 4, 5, 6];
+    const NEW_PIN: &[u8] = &[6, 5, 4, 3, 2, 1];
+    const WRONG_PIN: &[u8] = &[1, 1, 1, 1, 1, 1];
+    /// PINs of the wrong length, the ASCII characters instead of the digits, a byte past 9.
+    const MALFORMED_PINS: [&[u8]; 5] = [
+        &[],
+        &[1, 2, 3, 4, 5],
+        &[1, 2, 3, 4, 5, 6, 7],
+        b"123456",
+        &[1, 2, 3, 4, 5, 10],
+    ];
 
     /// A [`PinManager`] together with the secure storage it borrows, the way `WalletApp` holds
     /// them.
@@ -824,5 +873,42 @@ mod tests {
         // Update with correct old pin → clears the count
         f.update_pin(PIN, NEW_PIN).await.unwrap();
         assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
+    }
+
+    /// Runs a PIN operation that must panic on a malformed PIN, and reports whether it did.
+    async fn panics<T>(operation: impl Future<Output = T>) -> bool {
+        AssertUnwindSafe(operation).catch_unwind().await.is_err()
+    }
+
+    #[tokio::test]
+    async fn create_panics_on_a_malformed_pin_and_stores_nothing() {
+        let mut f = Fixture::new().await;
+
+        for pin in MALFORMED_PINS {
+            assert!(panics(f.create(pin)).await);
+        }
+
+        assert_eq!(f.status(), PinStatus::NotSet);
+        assert_eq!(f.stored(KEY_NAME_PIN_RECORD).await, None);
+    }
+
+    /// The panic comes before the PIN is checked: no attempt is counted, and the PIN stays as it
+    /// was.
+    #[tokio::test]
+    async fn a_malformed_pin_panics_without_counting_an_attempt() {
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
+
+        for pin in MALFORMED_PINS {
+            assert!(panics(f.verify_pin(pin)).await);
+            assert!(panics(f.update_pin(pin, NEW_PIN)).await);
+            assert!(panics(f.update_pin(PIN, pin)).await);
+        }
+
+        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
+        assert!(matches!(
+            f.verify_pin(PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
     }
 }

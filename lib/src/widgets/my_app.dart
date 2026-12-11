@@ -11,6 +11,7 @@ import '../utils/design_tokens.dart';
 import 'common/rust_stream_builder.dart';
 import 'common/loading_overlay.dart';
 import 'onboarding_screen.dart';
+import 'bootstrap_error_screen.dart';
 import 'reset_required_screen.dart';
 import 'cold_wallet_home.dart';
 import 'hot_wallet_home.dart';
@@ -38,12 +39,9 @@ class MyApp extends ConsumerWidget {
     return contextAsync.when(
       skipLoadingOnRefresh: false,
       loading: () => const SizedBox.shrink(),
-      error: (error, stack) => _buildApp(
-        mode: AppMode.init,
-        home: _BootstrapErrorScreen(
-          message: 'Failed to initialize app: $error',
-        ),
-      ),
+      // `initAppContext` has logged the error; the user gets a retry.
+      error: (error, stack) =>
+          _buildApp(mode: AppMode.init, home: const BootstrapErrorScreen()),
       data: (rustContext) {
         // A PIN record the app cannot load replaces the whole app with the
         // reset screen, whatever the mode: nothing else can work then.
@@ -68,10 +66,6 @@ class MyApp extends ConsumerWidget {
                         onNext: onNext,
                         onTermination: onTermination,
                       ),
-                  errorBuilder: (context, error) => _buildApp(
-                    mode: AppMode.init,
-                    home: _BootstrapErrorScreen(message: 'Error: $error'),
-                  ),
                   builder: (context, mode) {
                     return AppModeRevealSwitcher(mode: mode);
                   },
@@ -123,33 +117,6 @@ class MyApp extends ConsumerWidget {
         builder: (context, child) {
           return Stack(children: [?child, const GlobalLoadingOverlay()]);
         },
-      ),
-    );
-  }
-}
-
-/// Shown when the Rust core fails to start. Not localized: Rust is down.
-class _BootstrapErrorScreen extends StatelessWidget {
-  final String message;
-
-  const _BootstrapErrorScreen({required this.message});
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = DesignTokens.of(AppMode.init);
-    return Scaffold(
-      backgroundColor: tokens.colors.canvas,
-      body: Center(
-        child: Padding(
-          padding: EdgeInsets.all(DesignTokens.spacing.lg),
-          child: Text(
-            message,
-            style: DesignTokens.typography.body.copyWith(
-              color: tokens.colors.ink,
-            ),
-            textAlign: TextAlign.center,
-          ),
-        ),
       ),
     );
   }
