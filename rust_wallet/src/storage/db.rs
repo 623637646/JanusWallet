@@ -7,7 +7,7 @@ use rx_rust::{
     thread_mode::Shared,
 };
 use sea_orm::{
-    ActiveModelTrait, ConnectOptions, Database, DatabaseConnection, EntityTrait, IntoActiveModel,
+    ActiveModelTrait, ConnectOptions, DatabaseConnection, EntityTrait, IntoActiveModel,
     PrimaryKeyTrait,
 };
 use std::{
@@ -93,7 +93,7 @@ pub trait Repository {
 
 /// SQLite-backed [`Repository`]. Cheap to clone (shared connection).
 #[derive(Clone)]
-pub struct DBManager {
+pub struct Database {
     connection: Arc<RwLock<DatabaseConnection>>,
     working_path: Option<PathBuf>,
     reset_notify: PublishSubject<'static, (), Infallible, Shared>,
@@ -101,10 +101,10 @@ pub struct DBManager {
 
 const DB_NAME: &str = "wallet.db";
 
-impl DBManager {
+impl Database {
     /// Opens (or creates) `<working_path>/wallet.db` and syncs the schema.
     pub(crate) async fn new(working_path: PathBuf) -> Result<Self, RepositoryError> {
-        let connection = DBManager::connect_db(Some(&working_path)).await?;
+        let connection = Database::connect_db(Some(&working_path)).await?;
         Ok(Self {
             connection: Arc::new(RwLock::new(connection)),
             working_path: Some(working_path),
@@ -135,7 +135,7 @@ impl DBManager {
         let mut opt = ConnectOptions::new(db_url);
         opt.sqlx_logging(false);
 
-        let connection = Database::connect(opt).await?;
+        let connection = sea_orm::Database::connect(opt).await?;
         log::info!("Database connected");
 
         // Register schema
@@ -150,7 +150,7 @@ impl DBManager {
     /// In-memory database for tests.
     #[cfg(test)]
     pub(crate) async fn new_memory_db() -> Result<Self, RepositoryError> {
-        let connection = DBManager::connect_db(None).await?;
+        let connection = Database::connect_db(None).await?;
         Ok(Self {
             connection: Arc::new(RwLock::new(connection)),
             working_path: None,
@@ -159,7 +159,7 @@ impl DBManager {
     }
 }
 
-impl Repository for DBManager {
+impl Repository for Database {
     fn read_unique<T>(
         &self,
     ) -> impl Future<Output = Result<T::Model, RepositoryError>> + Send + 'static
@@ -240,7 +240,7 @@ impl Repository for DBManager {
             }
 
             // reconnect
-            *connection = DBManager::connect_db(working_path.as_deref()).await?;
+            *connection = Database::connect_db(working_path.as_deref()).await?;
 
             // drop lock
             drop(lock);
@@ -269,7 +269,7 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<ResetSubscription>();
 
-        let db = DBManager::new_memory_db().await.unwrap();
+        let db = Database::new_memory_db().await.unwrap();
         let target: BehaviorSubject<'static, u8, Infallible, Shared> = BehaviorSubject::shared(7);
         let subscription = db.reset_default_when_reset_notify(target.clone());
 
@@ -313,7 +313,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_unique_then_read_unique_round_trips() {
-        let db = DBManager::new_memory_db().await.unwrap();
+        let db = Database::new_memory_db().await.unwrap();
 
         let model = cold_model();
         db.write_unique::<app_mode::Entity>(model.clone())
@@ -335,7 +335,7 @@ mod tests {
     #[tokio::test]
     async fn reset_wipes_file_db_and_notifies() {
         let dir = temp_working_dir();
-        let db = DBManager::new(dir.clone()).await.unwrap();
+        let db = Database::new(dir.clone()).await.unwrap();
 
         let received = StdArc::new(Mutex::new(0usize));
         let received_cloned = received.clone();

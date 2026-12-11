@@ -17,7 +17,7 @@ pub enum SecureStorageError {
 
 /// Key/value store for small secrets (device secret, PIN failure counter).
 ///
-/// Implemented by [`SecureStorageManager`] in production and by a mock in
+/// Implemented by [`HostSecureStorage`] in production and by a mock in
 /// tests.
 pub trait SecureStorage {
     /// Stores `data` under `key`; `None` deletes the key.
@@ -56,7 +56,7 @@ pub type SecureStorageCleaner =
 /// [`SecureStorage`] that forwards to the host-provided closures.
 ///
 /// ```
-/// use rust_wallet::managers::secure_storage::{SecureStorageError, SecureStorageWriter};
+/// use rust_wallet::storage::secure_storage::{SecureStorageError, SecureStorageWriter};
 /// use std::sync::Arc;
 ///
 /// // A writer that rejects everything; readers/cleaners follow the same shape.
@@ -65,13 +65,13 @@ pub type SecureStorageCleaner =
 /// });
 /// ```
 #[derive(Clone)]
-pub struct SecureStorageManager {
+pub struct HostSecureStorage {
     writer: SecureStorageWriter,
     reader: SecureStorageReader,
     cleaner: SecureStorageCleaner,
 }
 
-impl SecureStorageManager {
+impl HostSecureStorage {
     pub(crate) fn new(
         writer: SecureStorageWriter,
         reader: SecureStorageReader,
@@ -85,7 +85,7 @@ impl SecureStorageManager {
     }
 }
 
-impl SecureStorage for SecureStorageManager {
+impl SecureStorage for HostSecureStorage {
     async fn write(&self, key: String, data: Option<Vec<u8>>) -> Result<(), SecureStorageError> {
         // Routine traffic, so `debug`: at `warn` every read and write of normal operation drowns
         // out the entries that really are warnings. Only the key is logged, never the value.

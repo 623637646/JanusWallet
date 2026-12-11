@@ -2,7 +2,7 @@ use crate::utils::bridge_helper::{bridge_event_stream, BridgeSubscription};
 use flutter_rust_bridge::{frb, DartFnFuture, PanicBacktrace};
 pub use rust_wallet::logger::{LogEntry, LogLevel};
 use rust_wallet::{
-    app::WalletApp, logger::get_logger_observable, managers::secure_storage::SecureStorageError,
+    app::WalletApp, logger::get_logger_observable, storage::secure_storage::SecureStorageError,
 };
 use std::convert::Infallible;
 use std::num::NonZeroUsize;

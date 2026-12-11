@@ -1,6 +1,6 @@
-use crate::managers::{
-    app_mode::{self, AppMode},
-    db::{Repository, RepositoryError, ResetSubscription},
+use crate::{
+    managers::app_mode::{self, AppMode},
+    storage::db::{Repository, RepositoryError, ResetSubscription},
 };
 use rx_rust::{
     observer::Observer,

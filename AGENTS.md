@@ -12,7 +12,7 @@ The app is unreleased. Choose the best design every time, whatever it costs to c
 
 - **`lib/`**: Flutter UI. Business logic and state live in Rust; Dart renders the streams Rust exposes.
 - **`rust/`**: the flutter_rust_bridge layer. Methods in `rust/src/api/` stay thin and delegate to `WalletApp` in `rust_wallet`. Expose Rust state to Dart through [bridge_helper.rs](rust/src/utils/bridge_helper.rs): `bridge_state_stream` for a current value, `bridge_event_stream` when every value counts.
-- **`rust_wallet/`**: all business logic: the managers in `src/managers/`, SQLite through sea-orm, localization, rx-rust observables.
+- **`rust_wallet/`**: all business logic: the managers in `src/managers/`, the SQLite database (sea-orm) and host secure storage in `src/storage/`, localization, rx-rust observables.
 - **`rust_secret/`**: pure cryptography (PIN key derivation, encryption, key pairs). It has no I/O and no knowledge of the wallet, and zeroizes every secret once used.
 
 ## Code generation

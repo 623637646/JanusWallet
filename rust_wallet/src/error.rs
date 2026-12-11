@@ -1,4 +1,7 @@
-use crate::managers::{db, pin, secure_storage};
+use crate::{
+    managers::pin,
+    storage::{db, secure_storage},
+};
 use thiserror::Error;
 
 /// Unified error type returned by [`crate::app::WalletApp`] and the managers.

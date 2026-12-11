@@ -1,6 +1,6 @@
-use crate::managers::{
-    db::{Repository, RepositoryError, ResetSubscription},
-    localization::{self, Language},
+use crate::{
+    managers::localization::{self, Language},
+    storage::db::{Repository, RepositoryError, ResetSubscription},
 };
 use fluent_bundle::FluentValue;
 use fluent_langneg::{NegotiationStrategy, negotiate_languages};
@@ -229,21 +229,21 @@ impl From<&Language> for LookupLanguage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::managers::db::DBManager;
+    use crate::storage::db::Database;
     use rx_rust::observable::ObservableExt;
 
     const TITLE_ID: &str = "settings-title";
     const TITLE_EN: &str = "Settings";
     const TITLE_ZH: &str = "设置";
 
-    async fn manager() -> LocalizationManager<DBManager> {
-        let db = DBManager::new_memory_db().await.unwrap();
+    async fn manager() -> LocalizationManager<Database> {
+        let db = Database::new_memory_db().await.unwrap();
         LocalizationManager::new(db).await.unwrap()
     }
 
     /// Takes the text the manager currently resolves `text_id` to.
     async fn lookup(
-        manager: &LocalizationManager<DBManager>,
+        manager: &LocalizationManager<Database>,
         text_id: &str,
         args: Option<HashMap<String, String>>,
     ) -> Result<Option<String>, LocalizationError> {
