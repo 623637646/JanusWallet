@@ -67,13 +67,12 @@ pub(crate) fn encrypt(other_public_key: &X25519Key, plaintext: &[u8]) -> Option<
 /// including an ephemeral public key that is a low-order point. The plaintext
 /// is zeroized on drop.
 pub(crate) fn decrypt(
-    other_private_key: &X25519Key,
+    private_key: &StaticSecret,
     encrypted_data: &EncryptedData,
 ) -> Option<Zeroizing<Vec<u8>>> {
     let public_key = PublicKey::from(encrypted_data.public_key);
 
-    // generate shared secret (StaticSecret / SharedSecret zeroize themselves on drop)
-    let private_key = StaticSecret::from(*other_private_key);
+    // generate shared secret (SharedSecret zeroizes itself on drop)
     let shared_secret = private_key.diffie_hellman(&public_key);
     if !shared_secret.was_contributory() {
         return None;
@@ -83,7 +82,7 @@ pub(crate) fn decrypt(
     let key_bytes = derive_symmetric_key(
         shared_secret.as_bytes(),
         &encrypted_data.public_key,
-        PublicKey::from(&private_key).as_bytes(),
+        PublicKey::from(private_key).as_bytes(),
     );
 
     // decrypt
@@ -121,12 +120,11 @@ mod tests {
         let plaintext = b"secure payload";
 
         let private_key_src = StaticSecret::random();
-        let private_key_bytes: [u8; 32] = private_key_src.to_bytes();
         let public_key = PublicKey::from(&private_key_src);
 
         let encrypted = encrypt(public_key.as_bytes(), plaintext).unwrap();
 
-        let decrypted = decrypt(&private_key_bytes, &encrypted).unwrap();
+        let decrypted = decrypt(&private_key_src, &encrypted).unwrap();
         assert_eq!(decrypted.as_slice(), plaintext);
     }
 
@@ -141,9 +139,8 @@ mod tests {
 
         // Try decrypting with a WRONG private key
         let wrong_private_key = StaticSecret::random();
-        let wrong_private_key_bytes: [u8; 32] = wrong_private_key.to_bytes();
 
-        let result = decrypt(&wrong_private_key_bytes, &encrypted);
+        let result = decrypt(&wrong_private_key, &encrypted);
         assert!(result.is_none());
     }
 
@@ -180,7 +177,6 @@ mod tests {
     #[test]
     fn test_asymmetric_decrypt_rejects_low_order_ephemeral_key() {
         let private_key_src = StaticSecret::random();
-        let private_key_bytes: [u8; 32] = private_key_src.to_bytes();
         let public_key = PublicKey::from(&private_key_src);
 
         for point in LOW_ORDER_POINTS {
@@ -191,18 +187,17 @@ mod tests {
                 public_key: point,
                 encrypted_data: symmetric::encrypt(&key_bytes, b"forged", b""),
             };
-            assert!(decrypt(&private_key_bytes, &forged).is_none());
+            assert!(decrypt(&private_key_src, &forged).is_none());
         }
 
         // A genuine envelope still decrypts.
         let encrypted = encrypt(public_key.as_bytes(), b"secure payload").unwrap();
-        assert!(decrypt(&private_key_bytes, &encrypted).is_some());
+        assert!(decrypt(&private_key_src, &encrypted).is_some());
     }
 
     #[test]
     fn test_asymmetric_rejects_reencoded_ephemeral_key() {
         let private_key_src = StaticSecret::random();
-        let private_key_bytes: [u8; 32] = private_key_src.to_bytes();
         let public_key = PublicKey::from(&private_key_src);
 
         let mut encrypted = encrypt(public_key.as_bytes(), b"secure payload").unwrap();
@@ -211,13 +206,12 @@ mod tests {
         // shared secret, under different bytes. The key is bound to the bytes,
         // so the altered envelope must not decrypt.
         encrypted.public_key[31] ^= 0x80;
-        assert!(decrypt(&private_key_bytes, &encrypted).is_none());
+        assert!(decrypt(&private_key_src, &encrypted).is_none());
     }
 
     #[test]
     fn test_asymmetric_rejects_other_recipient_key_in_kdf() {
         let private_key_src = StaticSecret::random();
-        let private_key_bytes: [u8; 32] = private_key_src.to_bytes();
         let public_key = PublicKey::from(&private_key_src);
         let encrypted = encrypt(public_key.as_bytes(), b"secure payload").unwrap();
 
@@ -228,6 +222,6 @@ mod tests {
         let key_bytes =
             derive_symmetric_key(shared_secret.as_bytes(), &encrypted.public_key, &reencoded);
         assert!(symmetric::decrypt(&key_bytes, &encrypted.encrypted_data, b"").is_none());
-        assert!(decrypt(&private_key_bytes, &encrypted).is_some());
+        assert!(decrypt(&private_key_src, &encrypted).is_some());
     }
 }

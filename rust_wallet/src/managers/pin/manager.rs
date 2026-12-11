@@ -7,7 +7,7 @@ use crate::{
         secure_storage::{SecureStorage, SecureStorageError},
     },
 };
-use rust_secret::secret_context::{DeviceSecret, SecretContext};
+use rust_secret::secret_context::{DeviceSecret, SecretContext, UnlockError};
 use rx_rust::{observable::ObservableExt, operators::transforming::map::Map};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -57,7 +57,9 @@ pub(crate) const TOTAL_ATTEMPTS: u8 = 3;
 /// Creates, verifies and rotates the user's PIN.
 ///
 /// The PIN never touches disk: it locks a [`SecretContext`] stored in the
-/// database, mixed with a random device secret held in secure storage.
+/// database, mixed with a random device secret held in secure storage, which also seals the
+/// context. Only a PIN the seal proves wrong counts as a failed attempt; a device secret that
+/// does not open the seal is reported as [`PinError::CorruptedPinData`] and never counted.
 /// After `TOTAL_ATTEMPTS` (3) consecutive failures the attempt reports `Failed(0)`, and
 /// [`crate::app::WalletApp`] resets the app.
 ///
@@ -77,7 +79,8 @@ impl PinManager {
         let model = repository.read_unique::<pin::Entity>().await?;
         // Reported rather than asserted: stored data that cannot be read would otherwise panic on
         // every start, with no way out of it, and silently treating it as "no PIN set" would drop
-        // the PIN protection altogether.
+        // the PIN protection altogether. Only the framing can be checked here: whether the seal
+        // opens is known once the device secret is read, at the first PIN operation.
         let secret_context = match model.secret_context_data {
             Some(value) => Some(SecretContext::from_bytes(&value).ok_or_else(|| {
                 log::error!("Stored PIN data could not be read");
@@ -167,18 +170,18 @@ impl PinManager {
         old_pin: &[u8],
         new_pin: &[u8],
     ) -> Result<PinAttemptResult, WalletError> {
-        // A copy: the stored context only changes once the new one is persisted.
-        let Some(mut secret_context) = self.secret_context.value() else {
+        let Some(secret_context) = self.secret_context.value() else {
             return Err(PinError::PinNotSet.into());
         };
+        // A new context: the stored one only changes once the new one is persisted.
         let updated = {
             let device_secret = device_secret(secure_storage).await?;
             secret_context.update_pin(old_pin, new_pin, &device_secret)
         };
-        if !updated {
-            let remaining_attempts = handle_pin_failed(secure_storage).await?;
-            return Ok(PinAttemptResult::Failed(remaining_attempts));
-        }
+        let secret_context = match updated {
+            Ok(secret_context) => secret_context,
+            Err(error) => return unlock_failed(secure_storage, error).await,
+        };
         remove_pin_failed_count(secure_storage).await?;
 
         let mut model = pin::Model::default();
@@ -205,12 +208,34 @@ impl PinManager {
             let device_secret = device_secret(secure_storage).await?;
             secret_context.verify_pin(pin, &device_secret)
         };
-        if verified {
-            remove_pin_failed_count(secure_storage).await?;
-            Ok(PinAttemptResult::Success)
-        } else {
-            let remaining_attempts = handle_pin_failed(secure_storage).await?;
-            Ok(PinAttemptResult::Failed(remaining_attempts))
+        match verified {
+            Ok(()) => {
+                remove_pin_failed_count(secure_storage).await?;
+                Ok(PinAttemptResult::Success)
+            }
+            Err(error) => unlock_failed(secure_storage, error).await,
+        }
+    }
+}
+
+/// The outcome of an attempt that did not unlock the context.
+///
+/// Only [`UnlockError::WrongPin`] is a failed attempt. [`UnlockError::Corrupted`] means the
+/// device secret does not open the seal (it is not the one the PIN was created with, or the
+/// stored context was altered), so no PIN could succeed: counting it would wear the attempts
+/// down to a full reset for a fault the user cannot fix by typing. It is reported instead, and
+/// the count is left alone.
+async fn unlock_failed(
+    secure_storage: &mut impl SecureStorage,
+    error: UnlockError,
+) -> Result<PinAttemptResult, WalletError> {
+    match error {
+        UnlockError::WrongPin => Ok(PinAttemptResult::Failed(
+            handle_pin_failed(secure_storage).await?,
+        )),
+        UnlockError::Corrupted => {
+            log::error!("The device secret does not open the stored PIN data");
+            Err(PinError::CorruptedPinData.into())
         }
     }
 }
@@ -809,6 +834,30 @@ mod tests {
         ));
         assert_eq!(f.stored(KEY_NAME_DEVICE_SECRET).await, None);
         assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
+    }
+
+    /// A device secret that is there but does not open the stored PIN data, as when it went out
+    /// of step with the database, is reported and never counted: no PIN could succeed, so
+    /// counting would wear the attempts down to a full reset however often the user got it right.
+    #[tokio::test]
+    async fn a_device_secret_that_does_not_open_the_pin_data_is_reported_not_counted() {
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
+
+        f.store(KEY_NAME_DEVICE_SECRET, vec![0x11; 32]).await;
+
+        for _ in 0..=TOTAL_ATTEMPTS {
+            assert!(matches!(
+                f.verify_pin(PIN).await,
+                Err(WalletError::PinError(PinError::CorruptedPinData))
+            ));
+            assert!(matches!(
+                f.update_pin(PIN, NEW_PIN).await,
+                Err(WalletError::PinError(PinError::CorruptedPinData))
+            ));
+        }
+        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
+        assert!(f.manager.secret_context.value().is_some());
     }
 
     /// Every PIN gets a device secret of its own, so a secret left behind by an earlier PIN is
