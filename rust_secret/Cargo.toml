@@ -14,6 +14,6 @@ x25519-dalek = { version = "3.0.0", features = ["getrandom", "static_secrets"] }
 hkdf = "0.13.0"
 # `zeroize` makes SHA-256 state wipe itself on drop. The HMAC inside HKDF keeps its key as two
 # such states, and neither `hkdf` nor `hmac` can wipe them: their own features reach no further
-# than the input buffer. Checked at compile time in lib.rs.
+# than the input buffer.
 sha2 = { version = "0.11.1", features = ["zeroize"] }
 zeroize = "1.9.2"
