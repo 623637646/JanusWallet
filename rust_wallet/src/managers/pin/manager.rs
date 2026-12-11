@@ -22,20 +22,16 @@ use std::convert::Infallible;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-/// State-machine violations (e.g. verifying before a PIN exists) and unusable stored PIN data.
+/// An operation the current PIN state does not allow, or stored PIN data that cannot be used.
 #[derive(Error, Debug)]
 pub enum PinError {
-    #[error("Create pin when has pin")]
-    CreatePinWhenHasPin,
+    /// Creating a PIN while one is set.
+    #[error("A PIN is already set")]
+    PinAlreadySet,
 
-    #[error("Delete pin when no pin")]
-    DeletePinWhenNoPin,
-
-    #[error("Update pin when no pin")]
-    UpdatePinWhenNoPin,
-
-    #[error("Verify pin when no pin")]
-    VerifyPinWhenNoPin,
+    /// Deleting, updating or verifying the PIN while none is set.
+    #[error("No PIN is set")]
+    PinNotSet,
 
     /// The stored secret context or device secret cannot be used. Which one is logged where it
     /// is detected; callers handle both the same way.
@@ -249,11 +245,10 @@ where
             .map(is_pin_set as fn(_) -> _)
     }
 
-    /// Sets the initial PIN. Errors with [`PinError::CreatePinWhenHasPin`]
-    /// if one exists.
+    /// Sets the initial PIN. Errors with [`PinError::PinAlreadySet`] if one exists.
     pub async fn create(&self, pin: &[u8]) -> Result<(), WalletError> {
         if self.secret_context.value().is_some() {
-            return Err(PinError::CreatePinWhenHasPin.into());
+            return Err(PinError::PinAlreadySet.into());
         }
         let secret_context = {
             let device_secret = self.device_secret().await?;
@@ -280,7 +275,7 @@ where
     /// returned, since the PIN the caller asked to delete is deleted.
     pub async fn delete_pin(&self) -> Result<(), WalletError> {
         if self.secret_context.value().is_none() {
-            return Err(PinError::DeletePinWhenNoPin.into());
+            return Err(PinError::PinNotSet.into());
         }
 
         let mut model = pin::Model::default();
@@ -305,7 +300,7 @@ where
         new_pin: &[u8],
     ) -> Result<PinAttemptResult, WalletError> {
         let Some(mut secret_context) = self.secret_context.value() else {
-            return Err(PinError::UpdatePinWhenNoPin.into());
+            return Err(PinError::PinNotSet.into());
         };
         let updated = {
             let device_secret = self.device_secret().await?;
@@ -328,7 +323,7 @@ where
     /// Checks `pin`; success resets the failure counter.
     pub async fn verify_pin(&self, pin: &[u8]) -> Result<PinAttemptResult, WalletError> {
         let Some(secret_context) = self.secret_context.value() else {
-            return Err(PinError::VerifyPinWhenNoPin.into());
+            return Err(PinError::PinNotSet.into());
         };
         let verified = {
             let device_secret = self.device_secret().await?;
@@ -440,7 +435,7 @@ mod tests {
         assert!(manager.secret_context.value().is_none());
         assert!(matches!(
             manager.verify_pin(PIN).await,
-            Err(WalletError::PinError(PinError::VerifyPinWhenNoPin))
+            Err(WalletError::PinError(PinError::PinNotSet))
         ));
     }
 
@@ -506,7 +501,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(WalletError::PinError(PinError::CreatePinWhenHasPin))
+            Err(WalletError::PinError(PinError::PinAlreadySet))
         ));
         assert!(matches!(
             manager.verify_pin(PIN).await,
@@ -530,7 +525,7 @@ mod tests {
         assert!(manager.secret_context.value().is_none());
         assert!(matches!(
             manager.verify_pin(PIN).await,
-            Err(WalletError::PinError(PinError::VerifyPinWhenNoPin))
+            Err(WalletError::PinError(PinError::PinNotSet))
         ));
     }
 
@@ -611,7 +606,7 @@ mod tests {
 
         assert!(matches!(
             manager.delete_pin().await,
-            Err(WalletError::PinError(PinError::DeletePinWhenNoPin))
+            Err(WalletError::PinError(PinError::PinNotSet))
         ));
     }
 
@@ -662,7 +657,7 @@ mod tests {
 
         assert!(matches!(
             manager.update_pin(PIN, NEW_PIN).await,
-            Err(WalletError::PinError(PinError::UpdatePinWhenNoPin))
+            Err(WalletError::PinError(PinError::PinNotSet))
         ));
     }
 
