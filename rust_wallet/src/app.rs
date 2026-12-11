@@ -1,9 +1,15 @@
 use crate::{
     error::WalletError,
     managers::{
-        app_mode::manager::AppModeManager,
-        localization::manager::LocalizationManager,
-        pin::manager::{AppResetSubscription, PinManager},
+        app_mode::{
+            entities::AppMode,
+            manager::{AppModeManager, AppModeObservable},
+        },
+        localization::{
+            entities::Language,
+            manager::{LanguageObservable, LocalizationManager, TextLookup},
+        },
+        pin::manager::{HasPin, PinAttemptResult, PinManager},
     },
     storage::{
         db::{Database, Repository},
@@ -14,10 +20,20 @@ use crate::{
     },
 };
 use bon::bon;
-use rx_rust::observable::ObservableExt;
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 /// Top-level container owning every manager and their shared dependencies.
+///
+/// # Ownership and concurrency
+///
+/// `WalletApp` is the single owner of all wallet state and of the only handles to the database
+/// and to secure storage, neither of which is `Clone`. Managers hold no handle of their own:
+/// `WalletApp` lends them the ones a call needs. Every method that changes state takes
+/// `&mut self`, so whoever embeds `WalletApp` has to give it exclusive access for the call, and
+/// two changes can never interleave. Methods that only hand out observables take `&self`.
+///
+/// Keep it that way: never clone a handle, and never move one into a spawned task or a
+/// subscription callback, since either would let a change bypass `&mut self`.
 ///
 /// Build it with the generated builder (`bon`). All secure-storage
 /// operations are delegated to closures supplied by the host (Dart).
@@ -28,14 +44,13 @@ use std::path::PathBuf;
 /// use rust_wallet::storage::secure_storage::{
 ///     SecureStorageCleaner, SecureStorageReader, SecureStorageWriter,
 /// };
-/// use std::sync::Arc;
 ///
 /// # async fn example() -> Result<(), rust_wallet::error::WalletError> {
-/// let writer: SecureStorageWriter = Arc::new(|_key, _data| Box::pin(async { Ok(()) }));
-/// let reader: SecureStorageReader = Arc::new(|_key| Box::pin(async { Ok(None) }));
-/// let cleaner: SecureStorageCleaner = Arc::new(|| Box::pin(async { Ok(()) }));
+/// let writer: SecureStorageWriter = Box::new(|_key, _data| Box::pin(async { Ok(()) }));
+/// let reader: SecureStorageReader = Box::new(|_key| Box::pin(async { Ok(None) }));
+/// let cleaner: SecureStorageCleaner = Box::new(|| Box::pin(async { Ok(()) }));
 ///
-/// let app = WalletApp::builder()
+/// let mut app = WalletApp::builder()
 ///     .working_dir("/path/to/app/data".into())
 ///     .secure_storage_writer(writer)
 ///     .secure_storage_reader(reader)
@@ -43,22 +58,20 @@ use std::path::PathBuf;
 ///     .build()
 ///     .await?;
 ///
-/// app.app_mode_manager.set_app_mode(AppMode::ColdWallet).await?;
+/// app.set_app_mode(AppMode::ColdWallet).await?;
 /// # Ok(()) }
 /// ```
 pub struct WalletApp {
     database: Database,
     secure_storage: HostSecureStorage,
-    pub app_mode_manager: AppModeManager<Database>,
-    pub localization_manager: LocalizationManager<Database>,
-    pub pin_manager: PinManager<Database, HostSecureStorage>,
-    _subscription: AppResetSubscription,
+    app_mode_manager: AppModeManager,
+    localization_manager: LocalizationManager,
+    pin_manager: PinManager,
 }
 
 #[bon]
 impl WalletApp {
-    /// Opens the database under `working_dir`, loads persisted state into every
-    /// manager and starts listening for the PIN-exhaustion reset signal.
+    /// Opens the database under `working_dir` and loads persisted state into every manager.
     #[builder]
     pub async fn new(
         working_dir: PathBuf,
@@ -66,48 +79,15 @@ impl WalletApp {
         secure_storage_reader: SecureStorageReader,
         secure_storage_cleaner: SecureStorageCleaner,
     ) -> Result<Self, WalletError> {
-        // Data base
         let database = Database::new(working_dir).await?;
-
-        // Secure storage
         let secure_storage = HostSecureStorage::new(
             secure_storage_writer,
             secure_storage_reader,
             secure_storage_cleaner,
         );
-
-        // App settings
-        let app_mode_manager = AppModeManager::new(database.clone()).await?;
-
-        // Localization
-        let localization_manager = LocalizationManager::new(database.clone()).await?;
-
-        // Pin
-        let pin_manager = PinManager::new(database.clone(), secure_storage.clone()).await?;
-
-        // Subscribe to pin reset signal: when PIN attempts are exhausted, perform a full app reset.
-        // The runtime handle is captured here because rx-rust invokes the callback synchronously
-        // on the emitting thread, which is not guaranteed to be a tokio worker.
-        let database_cloned = database.clone();
-        let secure_storage_cloned = secure_storage.clone();
-        let runtime = tokio::runtime::Handle::current();
-        let _subscription = pin_manager.app_reset_required().subscribe_with_callback(
-            move |_| {
-                let db = database_cloned.clone();
-                let storage = secure_storage_cloned.clone();
-                runtime.spawn(async move {
-                    // Logged, not unwrapped: this runs detached, so a panic here would be
-                    // swallowed by the task and leave no trace of a reset that did not happen.
-                    match do_reset_app(&storage, &db).await {
-                        Ok(()) => log::warn!("App reset after exhausted PIN attempts"),
-                        Err(error) => {
-                            log::error!("App reset after exhausted PIN attempts failed: {error}")
-                        }
-                    }
-                });
-            },
-            |_| {},
-        );
+        let app_mode_manager = AppModeManager::new(&database).await?;
+        let localization_manager = LocalizationManager::new(&database).await?;
+        let pin_manager = PinManager::new(&database).await?;
 
         Ok(Self {
             database,
@@ -115,20 +95,303 @@ impl WalletApp {
             app_mode_manager,
             localization_manager,
             pin_manager,
-            _subscription,
         })
-    }
-
-    /// Wipes secure storage and the database, then notifies every manager so
-    /// their observables emit default values. Irreversible.
-    pub async fn reset_app(&self) -> Result<(), WalletError> {
-        do_reset_app(&self.secure_storage, &self.database).await
     }
 }
 
-async fn do_reset_app(storage: &HostSecureStorage, db: &Database) -> Result<(), WalletError> {
-    log::warn!("Resetting the app: clearing secure storage and the database");
-    storage.clean().await?;
-    db.reset().await?;
-    Ok(())
+/// App mode.
+impl WalletApp {
+    /// The current mode; replays the latest value to new subscribers.
+    ///
+    /// ```no_run
+    /// # use rust_wallet::app::WalletApp;
+    /// # use rx_rust::observable::ObservableExt;
+    /// # fn example(app: &WalletApp) {
+    /// let _sub = app
+    ///     .app_mode()
+    ///     .subscribe_with_callback(|mode| println!("mode = {mode:?}"), |_| {});
+    /// # }
+    /// ```
+    pub fn app_mode(&self) -> AppModeObservable {
+        self.app_mode_manager.app_mode()
+    }
+
+    /// Persists `app_mode` and emits it on [`app_mode`](Self::app_mode).
+    pub async fn set_app_mode(&mut self, app_mode: AppMode) -> Result<(), WalletError> {
+        self.app_mode_manager
+            .set_app_mode(&mut self.database, app_mode)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Localization.
+impl WalletApp {
+    /// The user's explicit choice (`None` = follow the system).
+    pub fn language(&self) -> LanguageObservable {
+        self.localization_manager.language()
+    }
+
+    /// Persists the user's choice; every [`lookup`](Self::lookup) re-emits in it.
+    pub async fn set_language(&mut self, language: Option<Language>) -> Result<(), WalletError> {
+        self.localization_manager
+            .set_language(&mut self.database, language)
+            .await?;
+        Ok(())
+    }
+
+    /// Updates the host locales (BCP-47 tags, most preferred first). Unparseable tags are
+    /// ignored.
+    pub fn set_system_languages(&mut self, languages: Vec<String>) {
+        self.localization_manager
+            .set_supported_system_languages(languages);
+    }
+
+    /// Resolves `text_id` in the effective language, re-emitting whenever it changes. Fails if
+    /// no locale defines the id.
+    ///
+    /// ```no_run
+    /// # use rust_wallet::{app::WalletApp, managers::localization::entities::Language};
+    /// # use rx_rust::observable::ObservableExt;
+    /// # use std::collections::HashMap;
+    /// # async fn example(app: &mut WalletApp) -> Result<(), rust_wallet::error::WalletError> {
+    /// app.set_system_languages(vec!["zh-CN".into(), "en".into()]);
+    ///
+    /// let args = HashMap::from([("attempts".to_string(), "2".to_string())]);
+    /// let _sub = app
+    ///     .lookup("pin-incorrect".into(), Some(args))
+    ///     .subscribe_with_callback(|text| println!("{text}"), |_| {});
+    ///
+    /// app.set_language(Some(Language::English)).await?; // the stream re-emits in English
+    /// # Ok(()) }
+    /// ```
+    pub fn lookup(&self, text_id: String, args: Option<HashMap<String, String>>) -> TextLookup {
+        self.localization_manager.lookup(text_id, args)
+    }
+}
+
+/// PIN.
+impl WalletApp {
+    /// Whether a PIN is set; replays the latest value.
+    pub fn has_pin(&self) -> HasPin {
+        self.pin_manager.has_pin()
+    }
+
+    /// Sets the initial PIN. Fails if one exists.
+    ///
+    /// ```no_run
+    /// # use rust_wallet::{app::WalletApp, managers::pin::manager::PinAttemptResult};
+    /// # async fn example(app: &mut WalletApp) -> Result<(), rust_wallet::error::WalletError> {
+    /// app.create_pin(b"123456").await?;
+    ///
+    /// match app.verify_pin(b"000000").await? {
+    ///     PinAttemptResult::Success => println!("unlocked"),
+    ///     PinAttemptResult::Failed(left) => println!("{left} attempts left"),
+    /// }
+    ///
+    /// app.update_pin(b"123456", b"654321").await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn create_pin(&mut self, pin: &[u8]) -> Result<(), WalletError> {
+        self.pin_manager
+            .create(&mut self.database, &mut self.secure_storage, pin)
+            .await
+    }
+
+    /// Removes the PIN. Fails if none is set.
+    pub async fn delete_pin(&mut self) -> Result<(), WalletError> {
+        self.pin_manager
+            .delete_pin(&mut self.database, &mut self.secure_storage)
+            .await
+    }
+
+    /// Replaces the PIN. A wrong `old_pin` counts as a failed attempt; the last one resets the
+    /// app before this returns.
+    pub async fn update_pin(
+        &mut self,
+        old_pin: &[u8],
+        new_pin: &[u8],
+    ) -> Result<PinAttemptResult, WalletError> {
+        let result = self
+            .pin_manager
+            .update_pin(
+                &mut self.database,
+                &mut self.secure_storage,
+                old_pin,
+                new_pin,
+            )
+            .await?;
+        self.reset_if_attempts_exhausted(result).await
+    }
+
+    /// Checks the PIN. A wrong one counts as a failed attempt; the last one resets the app
+    /// before this returns.
+    pub async fn verify_pin(&mut self, pin: &[u8]) -> Result<PinAttemptResult, WalletError> {
+        let result = self
+            .pin_manager
+            .verify_pin(&mut self.secure_storage, pin)
+            .await?;
+        self.reset_if_attempts_exhausted(result).await
+    }
+
+    /// Resets the app once the attempts are used up, inside the same call that used up the last
+    /// one: nothing can run between the attempt and the reset.
+    ///
+    /// A failed reset is returned, not swallowed. The count is already persisted at the limit,
+    /// so the next attempt reports exhaustion and resets again.
+    async fn reset_if_attempts_exhausted(
+        &mut self,
+        result: PinAttemptResult,
+    ) -> Result<PinAttemptResult, WalletError> {
+        if let PinAttemptResult::Failed(0) = result {
+            log::warn!("PIN attempts exhausted, resetting the app");
+            self.reset_app().await.inspect_err(|error| {
+                log::error!("App reset after exhausted PIN attempts failed: {error}");
+            })?;
+        }
+        Ok(result)
+    }
+}
+
+/// Reset.
+impl WalletApp {
+    /// Wipes the database and secure storage, and puts every manager back to its default.
+    /// Irreversible.
+    ///
+    /// The database goes first: it holds the PIN record, which the device secret in secure
+    /// storage unlocks. Wiping the secret first and then failing to wipe the database would leave
+    /// a PIN that can never be verified. The other way round, a failure to clean secure storage
+    /// only leaves a device secret and a failure count behind, which the next PIN reuses and
+    /// clears.
+    pub async fn reset_app(&mut self) -> Result<(), WalletError> {
+        log::warn!("Resetting the app: clearing the database and secure storage");
+        self.database.reset().await?;
+        self.app_mode_manager.reset_to_default();
+        self.localization_manager.reset_to_default();
+        self.pin_manager.reset_to_default();
+        self.secure_storage.clean().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        managers::pin::manager::TOTAL_ATTEMPTS, storage::secure_storage::SecureStorageError,
+    };
+    use rx_rust::observable::ObservableExt;
+    use std::sync::{Arc, Mutex};
+
+    const PIN: &[u8] = b"123456";
+    const WRONG_PIN: &[u8] = b"111111";
+
+    type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+    /// A `WalletApp` on a fresh database in its own directory, with secure storage kept in
+    /// `store`, which the test can inspect.
+    async fn app(store: &Store) -> (WalletApp, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "janus_wallet_app_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (writer_store, reader_store, cleaner_store) =
+            (store.clone(), store.clone(), store.clone());
+        let writer: SecureStorageWriter = Box::new(move |key, data| {
+            let mut store = writer_store.lock().unwrap();
+            match data {
+                Some(data) => store.insert(key, data),
+                None => store.remove(&key),
+            };
+            Box::pin(async { Ok(()) })
+        });
+        let reader: SecureStorageReader = Box::new(move |key| {
+            let value = reader_store.lock().unwrap().get(&key).cloned();
+            Box::pin(async move { Ok::<_, SecureStorageError>(value) })
+        });
+        let cleaner: SecureStorageCleaner = Box::new(move || {
+            cleaner_store.lock().unwrap().clear();
+            Box::pin(async { Ok(()) })
+        });
+        let app = WalletApp::builder()
+            .working_dir(dir.clone())
+            .secure_storage_writer(writer)
+            .secure_storage_reader(reader)
+            .secure_storage_cleaner(cleaner)
+            .build()
+            .await
+            .unwrap();
+        (app, dir)
+    }
+
+    /// The value a replaying observable holds now.
+    macro_rules! current {
+        ($observable:expr) => {
+            $observable
+                .into_try_future()
+                .await
+                .unwrap()
+                .expect("a replaying observable")
+        };
+    }
+
+    /// The last allowed failure wipes everything within the same call, so the attempt that used
+    /// up the PIN is answered only once the wallet is gone.
+    #[tokio::test]
+    async fn the_last_failed_attempt_resets_the_app_before_returning() {
+        let store = Store::default();
+        let (mut app, dir) = app(&store).await;
+        app.set_app_mode(AppMode::ColdWallet).await.unwrap();
+        app.set_language(Some(Language::Chinese)).await.unwrap();
+        app.create_pin(PIN).await.unwrap();
+
+        for remaining in (1..TOTAL_ATTEMPTS).rev() {
+            assert!(matches!(
+                app.verify_pin(WRONG_PIN).await,
+                Ok(PinAttemptResult::Failed(left)) if left == remaining
+            ));
+            assert!(current!(app.has_pin()));
+        }
+        assert!(matches!(
+            app.verify_pin(WRONG_PIN).await,
+            Ok(PinAttemptResult::Failed(0))
+        ));
+
+        assert!(!current!(app.has_pin()));
+        assert_eq!(current!(app.app_mode()), AppMode::Init);
+        assert_eq!(current!(app.language()), None);
+        assert!(store.lock().unwrap().is_empty());
+
+        // The wallet is usable again from scratch.
+        app.create_pin(PIN).await.unwrap();
+        assert!(matches!(
+            app.verify_pin(PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A reset takes the persisted state with it: a fresh start on the same directory finds
+    /// none of it.
+    #[tokio::test]
+    async fn reset_app_wipes_what_a_restart_would_load() {
+        let store = Store::default();
+        let (mut app, dir) = app(&store).await;
+        app.set_app_mode(AppMode::HotWallet).await.unwrap();
+        app.create_pin(PIN).await.unwrap();
+
+        app.reset_app().await.unwrap();
+
+        let restarted = PinManager::new(&app.database).await.unwrap();
+        assert!(!current!(restarted.has_pin()));
+        let restarted = AppModeManager::new(&app.database).await.unwrap();
+        assert_eq!(current!(restarted.app_mode()), AppMode::Init);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

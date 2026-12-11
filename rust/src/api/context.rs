@@ -6,7 +6,7 @@ use rust_wallet::{
 };
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin};
 
 /// FRB entry point, run once by `RustLib.init()`. Enables panic backtraces.
 #[flutter_rust_bridge::frb(init)]
@@ -77,7 +77,7 @@ pub async fn init_context(
         |_: Option<Infallible>| Box::pin(async {}),
     );
 
-    let secure_storage_writer = Arc::new(
+    let secure_storage_writer = Box::new(
         move |key: String,
               data: Option<Vec<u8>>|
               -> BoxFuture<'static, Result<(), SecureStorageError>> {
@@ -90,7 +90,7 @@ pub async fn init_context(
             })
         },
     );
-    let secure_storage_reader = Arc::new(
+    let secure_storage_reader = Box::new(
         move |key: String| -> BoxFuture<'static, Result<Option<Vec<u8>>, SecureStorageError>> {
             let future = secure_storage_reader(key);
             Box::pin(async {
@@ -101,7 +101,7 @@ pub async fn init_context(
             })
         },
     );
-    let secure_storage_cleaner = Arc::new(
+    let secure_storage_cleaner = Box::new(
         move || -> BoxFuture<'static, Result<(), SecureStorageError>> {
             let future = secure_storage_cleaner();
             Box::pin(async {
@@ -130,6 +130,15 @@ pub async fn init_context(
 
 /// Opaque handle to the running wallet core. Obtain it from [`init_context`];
 /// on the Dart side it is provided by `appContextProvider`.
+///
+/// Every method that changes state takes `&mut self`, which is what gives [`WalletApp`] the
+/// exclusive access its own `&mut self` methods ask for: FRB keeps an opaque type behind a lock,
+/// and holds the write lock for the whole of a `&mut self` call, so two of them never interleave.
+/// Methods that only subscribe take `&self`, and so the read lock. A Rust-side task that needs the
+/// wallet would have no such lock to go through; give `Context` one of its own then.
+///
+/// While a call holds the write lock it may wait on the Dart secure-storage callbacks, so those
+/// callbacks must never call back into `Context`: the call would wait for the lock forever.
 #[flutter_rust_bridge::frb(opaque)]
 pub struct Context {
     pub(crate) wallet_app: WalletApp,
@@ -143,7 +152,7 @@ impl Context {
     /// ```dart
     /// await ref.appContext.resetApp();
     /// ```
-    pub async fn reset_app(&self) -> anyhow::Result<()> {
+    pub async fn reset_app(&mut self) -> anyhow::Result<()> {
         self.wallet_app.reset_app().await?;
         Ok(())
     }

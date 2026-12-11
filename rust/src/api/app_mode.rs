@@ -27,11 +27,7 @@ impl Context {
         on_next: impl Fn(AppMode) -> DartFnFuture<()> + Send + 'static,
         on_termination: impl FnOnce(Option<BridgeNever>) -> DartFnFuture<()> + Send + 'static,
     ) -> BridgeSubscription {
-        bridge_state_stream(
-            self.wallet_app.app_mode_manager.app_mode(),
-            on_next,
-            on_termination,
-        )
+        bridge_state_stream(self.wallet_app.app_mode(), on_next, on_termination)
     }
 
     /// Persists the chosen mode.
@@ -39,11 +35,8 @@ impl Context {
     /// ```dart
     /// await ref.appContext.setAppMode(appMode: AppMode.coldWallet);
     /// ```
-    pub async fn set_app_mode(&self, app_mode: AppMode) -> anyhow::Result<()> {
-        self.wallet_app
-            .app_mode_manager
-            .set_app_mode(app_mode)
-            .await?;
+    pub async fn set_app_mode(&mut self, app_mode: AppMode) -> anyhow::Result<()> {
+        self.wallet_app.set_app_mode(app_mode).await?;
         Ok(())
     }
 }

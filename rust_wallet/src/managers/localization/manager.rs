@@ -1,6 +1,7 @@
 use crate::{
     managers::localization::{self, Language},
-    storage::db::{Repository, RepositoryError, ResetSubscription},
+    published::{Published, PublishedObservable},
+    storage::db::{Repository, RepositoryError},
 };
 use fluent_bundle::FluentValue;
 use fluent_langneg::{NegotiationStrategy, negotiate_languages};
@@ -9,12 +10,10 @@ use rx_rust::{
     observable::{
         ObservableExt, boxed_observable::SendBoxedObservable, either_observable::EitherObservable,
     },
-    observer::Observer,
     operators::creating::{just::Just, throw::Throw},
-    subject::{SubjectExt, SubjectObservable, behavior_subject::BehaviorSubject},
     thread_mode::Shared,
 };
-use std::{borrow::Cow, collections::HashMap, convert::Infallible, sync::LazyLock};
+use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
 use thiserror::Error;
 
 static_loader! {
@@ -56,16 +55,10 @@ pub enum LocalizationError {
     LocalizationTextNotFound(String),
 }
 
-/// The language the user picked, `None` when the system's is to be used.
-type LanguageSubject = BehaviorSubject<'static, Option<Language>, Infallible, Shared>;
-
-/// The languages the system reports, most preferred first.
-type SystemLanguageSubject = BehaviorSubject<'static, Vec<NegotiatedLanguage>, Infallible, Shared>;
-
-/// What [`LocalizationManager::language`] returns: the language subject's observable side only,
-/// so a consumer cannot push a language in and bypass [`LocalizationManager::set_language`],
-/// which persists it.
-pub type LanguageObservable = SubjectObservable<LanguageSubject>;
+/// What [`LocalizationManager::language`] returns: the language the user picked (`None` when the
+/// system's is to be used), which a consumer can follow but not change, so it cannot bypass
+/// [`LocalizationManager::set_language`], which persists it.
+pub type LanguageObservable = PublishedObservable<Option<Language>>;
 
 /// What [`LocalizationManager::lookup`] returns: the text, re-resolved whenever the language
 /// changes.
@@ -82,70 +75,55 @@ pub type TextLookup =
 /// match between the system locales and the bundled `locales/` (fallback
 /// `en`). Every [`lookup`](Self::lookup) stream re-emits when it changes.
 ///
-/// ```no_run
-/// # use rust_wallet::{app::WalletApp, managers::localization::entities::Language};
-/// # use rx_rust::observable::ObservableExt;
-/// # use std::collections::HashMap;
-/// # async fn example(app: &WalletApp) -> Result<(), rust_wallet::error::WalletError> {
-/// let i18n = &app.localization_manager;
-/// i18n.set_supported_system_languages(vec!["zh-CN".into(), "en".into()]);
-///
-/// let args = HashMap::from([("attempts".to_string(), "2".to_string())]);
-/// let _sub = i18n
-///     .lookup("pin-incorrect".into(), Some(args))
-///     .subscribe_with_callback(|text| println!("{text}"), |_| {});
-///
-/// i18n.set_language(Some(Language::English)).await?; // stream re-emits in English
-/// # Ok(()) }
-/// ```
-pub struct LocalizationManager<R> {
-    repository: R,
+/// Owned by [`crate::app::WalletApp`], which lends it the repository on every call; use it through
+/// `WalletApp`'s language methods, such as [`WalletApp::lookup`](crate::app::WalletApp::lookup).
+pub struct LocalizationManager {
     /// User-selected language; `None` = follow `system_language`.
-    language: LanguageSubject,
+    language: Published<Option<Language>>,
     /// Locales reported by the host, most preferred first.
-    system_language: SystemLanguageSubject,
-    _subscription: ResetSubscription,
+    system_language: Published<Vec<NegotiatedLanguage>>,
 }
 
-impl<R> LocalizationManager<R>
-where
-    R: Repository,
-{
-    pub(crate) async fn new(repository: R) -> Result<Self, RepositoryError> {
+impl LocalizationManager {
+    pub(crate) async fn new(repository: &impl Repository) -> Result<Self, RepositoryError> {
         let model = repository.read_unique::<localization::Entity>().await?;
-        let language = BehaviorSubject::shared(model.language);
-        let system_language = BehaviorSubject::shared(Vec::new());
-        let _subscription = repository.reset_default_when_reset_notify(language.clone());
-
         Ok(Self {
-            repository,
-            language,
-            system_language,
-            _subscription,
+            language: Published::new(model.language),
+            system_language: Published::new(Vec::new()),
         })
     }
 
     /// The user's explicit choice (`None` = system).
-    pub fn language(&self) -> LanguageObservable {
-        self.language.clone().into_observable()
+    pub(crate) fn language(&self) -> LanguageObservable {
+        self.language.observable()
     }
 
     /// Persists the user's choice and updates the effective language.
-    pub async fn set_language(&self, language: Option<Language>) -> Result<(), RepositoryError> {
+    pub(crate) async fn set_language(
+        &mut self,
+        repository: &mut impl Repository,
+        language: Option<Language>,
+    ) -> Result<(), RepositoryError> {
         let mut model = localization::Model::default();
         model.language = language.clone();
-        self.repository
+        repository
             .write_unique::<localization::Entity>(model)
             .await?;
         log::info!("Language set to {language:?}");
-        let _ = self.language.clone().on_next(language);
+        self.language.set(language);
         Ok(())
+    }
+
+    /// Back to following the system language after the repository has been wiped. The system
+    /// languages are the host's, not stored, so they stay.
+    pub(crate) fn reset_to_default(&mut self) {
+        self.language.set(None);
     }
 
     /// Updates the host locales (BCP-47 tags, most preferred first).
     /// Unparseable tags are ignored.
-    pub fn set_supported_system_languages(&self, languages: Vec<String>) {
-        let _ = self.system_language.clone().on_next(
+    pub(crate) fn set_supported_system_languages(&mut self, languages: Vec<String>) {
+        self.system_language.set(
             languages
                 .into_iter()
                 .filter_map(|s| s.parse().ok())
@@ -156,14 +134,19 @@ where
     /// Resolves `text_id` against the effective language: the one the user picked, or else the
     /// one negotiated from the system's.
     ///
-    /// Each lookup subscribes both subjects on its own rather than sharing one cached effective
+    /// Each lookup subscribes both languages on its own rather than sharing one cached effective
     /// language, so a language change negotiates once per live lookup. Negotiation is cheap, and
-    /// both subjects are multicast already, so nothing has to be kept alive in between.
+    /// both are multicast already, so nothing has to be kept alive in between. The pipeline holds
+    /// only their observable sides, so a live lookup cannot change either.
     ///
     /// Errors with [`LocalizationError::LocalizationTextNotFound`] if the id is missing in both
     /// the effective and fallback language.
-    pub fn lookup(&self, text_id: String, args: Option<HashMap<String, String>>) -> TextLookup {
-        let system_language = self.system_language.clone();
+    pub(crate) fn lookup(
+        &self,
+        text_id: String,
+        args: Option<HashMap<String, String>>,
+    ) -> TextLookup {
+        let system_language = self.system_language.observable();
         // Converted once here, not on every language change inside the pipeline.
         let args: Option<HashMap<Cow<'static, str>, FluentValue<'static>>> = args.map(|args| {
             args.into_iter()
@@ -171,7 +154,7 @@ where
                 .collect()
         });
         self.language
-            .clone()
+            .observable()
             // The two branches have different types, which `EitherObservable` holds without
             // boxing on every language change. Both emit the language the lookup needs, so the
             // conversion happens once per branch instead of once more for the two of them.
@@ -236,14 +219,15 @@ mod tests {
     const TITLE_EN: &str = "Settings";
     const TITLE_ZH: &str = "设置";
 
-    async fn manager() -> LocalizationManager<Database> {
+    async fn manager() -> (Database, LocalizationManager) {
         let db = Database::new_memory_db().await.unwrap();
-        LocalizationManager::new(db).await.unwrap()
+        let manager = LocalizationManager::new(&db).await.unwrap();
+        (db, manager)
     }
 
     /// Takes the text the manager currently resolves `text_id` to.
     async fn lookup(
-        manager: &LocalizationManager<Database>,
+        manager: &LocalizationManager,
         text_id: &str,
         args: Option<HashMap<String, String>>,
     ) -> Result<Option<String>, LocalizationError> {
@@ -256,16 +240,22 @@ mod tests {
     /// A language the user picked wins over the system's, in either direction.
     #[tokio::test]
     async fn a_selected_language_is_the_one_looked_up() {
-        let manager = manager().await;
+        let (mut db, mut manager) = manager().await;
         manager.set_supported_system_languages(vec!["zh-CN".to_owned()]);
 
-        manager.set_language(Some(Language::English)).await.unwrap();
+        manager
+            .set_language(&mut db, Some(Language::English))
+            .await
+            .unwrap();
         assert_eq!(
             lookup(&manager, TITLE_ID, None).await.unwrap().as_deref(),
             Some(TITLE_EN)
         );
 
-        manager.set_language(Some(Language::Chinese)).await.unwrap();
+        manager
+            .set_language(&mut db, Some(Language::Chinese))
+            .await
+            .unwrap();
         assert_eq!(
             lookup(&manager, TITLE_ID, None).await.unwrap().as_deref(),
             Some(TITLE_ZH)
@@ -275,8 +265,8 @@ mod tests {
     /// With no language picked, the system's is negotiated against the bundled locales.
     #[tokio::test]
     async fn the_system_language_is_negotiated_when_none_is_selected() {
-        let manager = manager().await;
-        manager.set_language(None).await.unwrap();
+        let (mut db, mut manager) = manager().await;
+        manager.set_language(&mut db, None).await.unwrap();
 
         manager.set_supported_system_languages(vec!["zh-Hans-CN".to_owned()]);
         assert_eq!(
@@ -288,8 +278,8 @@ mod tests {
     /// A system language none of the bundled locales covers falls back to English.
     #[tokio::test]
     async fn an_unsupported_system_language_falls_back_to_english() {
-        let manager = manager().await;
-        manager.set_language(None).await.unwrap();
+        let (mut db, mut manager) = manager().await;
+        manager.set_language(&mut db, None).await.unwrap();
 
         manager.set_supported_system_languages(vec!["fr-FR".to_owned()]);
         assert_eq!(
@@ -302,8 +292,11 @@ mod tests {
     /// lookup carrying them resolves the same as one without.
     #[tokio::test]
     async fn arguments_are_passed_to_the_lookup() {
-        let manager = manager().await;
-        manager.set_language(Some(Language::English)).await.unwrap();
+        let (mut db, mut manager) = manager().await;
+        manager
+            .set_language(&mut db, Some(Language::English))
+            .await
+            .unwrap();
 
         let args = HashMap::from([("unused".to_owned(), "value".to_owned())]);
         assert_eq!(
@@ -318,8 +311,11 @@ mod tests {
     /// A text id no locale defines fails the stream.
     #[tokio::test]
     async fn an_unknown_text_id_fails() {
-        let manager = manager().await;
-        manager.set_language(Some(Language::English)).await.unwrap();
+        let (mut db, mut manager) = manager().await;
+        manager
+            .set_language(&mut db, Some(Language::English))
+            .await
+            .unwrap();
 
         assert!(matches!(
             lookup(&manager, "no-such-text-id", None).await,
