@@ -72,6 +72,12 @@ pub struct WalletApp {
 #[bon]
 impl WalletApp {
     /// Opens the database under `working_dir` and loads persisted state into every manager.
+    ///
+    /// With no database yet, this is a fresh install, and secure storage is cleared before the
+    /// database is created. Secure storage can outlive the app's files (the iOS keychain survives
+    /// an uninstall), and without the database it was kept beside, it belongs to nothing: a PIN
+    /// left there would lock an empty wallet. Cleared first, so a crash before the database exists
+    /// clears it again on the next start.
     #[builder]
     pub async fn new(
         working_dir: PathBuf,
@@ -79,12 +85,16 @@ impl WalletApp {
         secure_storage_reader: SecureStorageReader,
         secure_storage_cleaner: SecureStorageCleaner,
     ) -> Result<Self, WalletError> {
-        let database = Database::new(working_dir).await?;
-        let secure_storage = HostSecureStorage::new(
+        let mut secure_storage = HostSecureStorage::new(
             secure_storage_writer,
             secure_storage_reader,
             secure_storage_cleaner,
         );
+        if !Database::exists(&working_dir)? {
+            log::info!("No database yet: clearing secure storage left from an earlier install");
+            secure_storage.clean().await?;
+        }
+        let database = Database::new(working_dir).await?;
         let app_mode_manager = AppModeManager::new(&database).await?;
         let localization_manager = LocalizationManager::new(&database).await?;
         let pin_manager = PinManager::new(&secure_storage).await?;
@@ -268,24 +278,40 @@ mod tests {
         storage::secure_storage::SecureStorageError,
     };
     use rx_rust::observable::ObservableExt;
-    use std::sync::{Arc, Mutex};
+    use std::{
+        path::Path,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU32, Ordering},
+        },
+    };
 
     const PIN: &[u8] = b"123456";
     const WRONG_PIN: &[u8] = b"111111";
 
     type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
+    /// A directory of its own for one test's database. Numbered, not timestamped: on macOS the
+    /// clock ticks in microseconds, so tests running in parallel could get the same time.
+    fn temp_dir() -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        std::env::temp_dir().join(format!(
+            "janus_wallet_app_test_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
     /// A `WalletApp` on a fresh database in its own directory, with secure storage kept in
     /// `store`, which the test can inspect.
     async fn app(store: &Store) -> (WalletApp, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "janus_wallet_app_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = temp_dir();
+        (open(&dir, store).await, dir)
+    }
+
+    /// A `WalletApp` started on `dir`, as a launch of the app would: on the database already
+    /// there, if any.
+    async fn open(dir: &Path, store: &Store) -> WalletApp {
         let (writer_store, reader_store, cleaner_store) =
             (store.clone(), store.clone(), store.clone());
         let writer: SecureStorageWriter = Box::new(move |key, data| {
@@ -304,15 +330,14 @@ mod tests {
             cleaner_store.lock().unwrap().clear();
             Box::pin(async { Ok(()) })
         });
-        let app = WalletApp::builder()
-            .working_dir(dir.clone())
+        WalletApp::builder()
+            .working_dir(dir.to_owned())
             .secure_storage_writer(writer)
             .secure_storage_reader(reader)
             .secure_storage_cleaner(cleaner)
             .build()
             .await
-            .unwrap();
-        (app, dir)
+            .unwrap()
     }
 
     /// The value a replaying observable holds now.
@@ -387,11 +412,13 @@ mod tests {
     #[tokio::test]
     async fn a_corrupted_pin_record_starts_the_app_and_a_reset_clears_it() {
         let store = Store::default();
+        let (app, dir) = app(&store).await;
+        drop(app);
         store
             .lock()
             .unwrap()
             .insert(KEY_NAME_PIN_RECORD.to_owned(), b"not a record".to_vec());
-        let (mut app, dir) = app(&store).await;
+        let mut app = open(&dir, &store).await;
 
         assert_eq!(current!(app.pin_status()), PinStatus::Corrupted);
         assert!(app.verify_pin(PIN).await.is_err());
@@ -401,6 +428,44 @@ mod tests {
         assert_eq!(current!(app.pin_status()), PinStatus::NotSet);
         assert!(store.lock().unwrap().is_empty());
         app.create_pin(PIN).await.unwrap();
+        assert!(matches!(
+            app.verify_pin(PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Secure storage that outlived the app's files, as the iOS keychain outlives an uninstall,
+    /// is cleared on a fresh install: the PIN it holds would lock a wallet that is gone.
+    #[tokio::test]
+    async fn a_fresh_install_clears_secure_storage_left_from_an_earlier_one() {
+        let store = Store::default();
+        let (mut earlier, dir) = app(&store).await;
+        earlier.create_pin(PIN).await.unwrap();
+        earlier.verify_pin(WRONG_PIN).await.unwrap();
+        drop(earlier);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (app, dir) = app(&store).await;
+
+        assert_eq!(current!(app.pin_status()), PinStatus::NotSet);
+        assert!(store.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A start on an existing database keeps secure storage: the PIN survives a restart.
+    #[tokio::test]
+    async fn a_restart_keeps_the_pin() {
+        let store = Store::default();
+        let (mut app, dir) = app(&store).await;
+        app.create_pin(PIN).await.unwrap();
+        drop(app);
+
+        let mut app = open(&dir, &store).await;
+
+        assert_eq!(current!(app.pin_status()), PinStatus::Enabled);
         assert!(matches!(
             app.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)

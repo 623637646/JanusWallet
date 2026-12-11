@@ -60,6 +60,13 @@ pub struct Database {
 const DB_NAME: &str = "wallet.db";
 
 impl Database {
+    /// Whether `<working_path>/wallet.db` exists, that is, whether [`new`](Self::new) would open
+    /// a database rather than create one. An error, such as a directory that cannot be read, is
+    /// returned rather than taken for "no database".
+    pub(crate) fn exists(working_path: &Path) -> Result<bool, RepositoryError> {
+        Ok(working_path.join(DB_NAME).try_exists()?)
+    }
+
     /// Opens (or creates) `<working_path>/wallet.db` and syncs the schema.
     pub(crate) async fn new(working_path: PathBuf) -> Result<Self, RepositoryError> {
         let connection = Database::connect_db(Some(&working_path)).await?;
