@@ -356,7 +356,6 @@ mod tests {
         secure_storage::{SecureStorageError, mock_secure_storage::MockSecureStorage},
     };
     use sea_orm::{EntityTrait, IntoActiveModel, PrimaryKeyTrait};
-
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -430,15 +429,74 @@ mod tests {
         }
     }
 
+    /// A [`PinManager`] together with the resources it uses, so that a test can reach them.
+    struct Fixture<R = Database> {
+        repository: R,
+        secure_storage: MockSecureStorage,
+        manager: PinManager<R, MockSecureStorage>,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            Self::with(
+                Database::new_memory_db().await.unwrap(),
+                MockSecureStorage::new(),
+            )
+            .await
+        }
+    }
+
+    impl<R: Repository + Clone> Fixture<R> {
+        async fn with(repository: R, secure_storage: MockSecureStorage) -> Self {
+            let manager = PinManager::new(repository.clone(), secure_storage.clone())
+                .await
+                .unwrap();
+            Self {
+                repository,
+                secure_storage,
+                manager,
+            }
+        }
+
+        async fn create(&mut self, pin: &[u8]) -> Result<(), WalletError> {
+            self.manager.create(pin).await
+        }
+
+        async fn delete_pin(&mut self) -> Result<(), WalletError> {
+            self.manager.delete_pin().await
+        }
+
+        async fn update_pin(
+            &mut self,
+            old_pin: &[u8],
+            new_pin: &[u8],
+        ) -> Result<PinAttemptResult, WalletError> {
+            self.manager.update_pin(old_pin, new_pin).await
+        }
+
+        async fn verify_pin(&mut self, pin: &[u8]) -> Result<PinAttemptResult, WalletError> {
+            self.manager.verify_pin(pin).await
+        }
+
+        async fn stored(&self, key: &str) -> Option<Vec<u8>> {
+            self.secure_storage.read(key.to_owned()).await.unwrap()
+        }
+
+        async fn store(&mut self, key: &str, value: Vec<u8>) {
+            self.secure_storage
+                .write(key.to_owned(), Some(value))
+                .await
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn new_manager_starts_without_pin() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage).await.unwrap();
+        let mut f = Fixture::new().await;
 
-        assert!(manager.secret_context.value().is_none());
+        assert!(f.manager.secret_context.value().is_none());
         assert!(matches!(
-            manager.verify_pin(PIN).await,
+            f.verify_pin(PIN).await,
             Err(WalletError::PinError(PinError::PinNotSet))
         ));
     }
@@ -448,13 +506,11 @@ mod tests {
     /// app reset, which clears the context from the repository's side.
     #[tokio::test]
     async fn has_pin_follows_the_secret_context() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db.clone(), secure_storage).await.unwrap();
+        let mut f = Fixture::new().await;
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in_observer = seen.clone();
-        let _subscription = manager.has_pin().subscribe_with_callback(
+        let _subscription = f.manager.has_pin().subscribe_with_callback(
             move |has_pin| seen_in_observer.lock().unwrap().push(has_pin),
             |_| {},
         );
@@ -462,89 +518,81 @@ mod tests {
         // Subscribing takes the current value.
         assert_eq!(*seen.lock().unwrap(), [false]);
 
-        manager.create(PIN).await.unwrap();
+        f.create(PIN).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [false, true]);
 
-        manager.delete_pin().await.unwrap();
+        f.delete_pin().await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [false, true, false]);
 
         // A reset clears the secret context from the repository's side, which has to reach
         // `has_pin` as well.
-        manager.create(PIN).await.unwrap();
-        db.reset().await.unwrap();
+        f.create(PIN).await.unwrap();
+        f.repository.reset().await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [false, true, false, true, false]);
     }
 
     #[tokio::test]
     async fn create_pin_stores_secret_context_and_verifies_pin() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage).await.unwrap();
+        let mut f = Fixture::new().await;
 
-        manager.create(PIN).await.unwrap();
+        f.create(PIN).await.unwrap();
 
-        assert!(manager.secret_context.value().is_some());
+        assert!(f.manager.secret_context.value().is_some());
         assert!(matches!(
-            manager.verify_pin(PIN).await,
+            f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
         ));
         assert!(matches!(
-            manager.verify_pin(WRONG_PIN).await,
+            f.verify_pin(WRONG_PIN).await,
             Ok(PinAttemptResult::Failed(_))
         ));
     }
 
     #[tokio::test]
     async fn create_pin_fails_when_pin_already_exists() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
 
-        let result = manager.create(NEW_PIN).await;
+        let result = f.create(NEW_PIN).await;
 
         assert!(matches!(
             result,
             Err(WalletError::PinError(PinError::PinAlreadySet))
         ));
         assert!(matches!(
-            manager.verify_pin(PIN).await,
+            f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
         ));
         assert!(matches!(
-            manager.verify_pin(NEW_PIN).await,
+            f.verify_pin(NEW_PIN).await,
             Ok(PinAttemptResult::Failed(_))
         ));
     }
 
     #[tokio::test]
     async fn delete_pin_clears_secret_context() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
 
-        manager.delete_pin().await.unwrap();
+        f.delete_pin().await.unwrap();
 
-        assert!(manager.secret_context.value().is_none());
+        assert!(f.manager.secret_context.value().is_none());
         assert!(matches!(
-            manager.verify_pin(PIN).await,
+            f.verify_pin(PIN).await,
             Err(WalletError::PinError(PinError::PinNotSet))
         ));
     }
 
     #[tokio::test]
     async fn delete_pin_removes_the_device_secret_and_the_failure_count() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
-        manager.create(PIN).await.unwrap();
-        manager.verify_pin(WRONG_PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
+        f.verify_pin(WRONG_PIN).await.unwrap();
 
-        manager.delete_pin().await.unwrap();
+        f.delete_pin().await.unwrap();
 
         for key in [KEY_NAME_DEVICE_SECRET, KEY_NAME_NUMBER_OF_PIN_FAILED] {
-            assert_eq!(secure_storage.read(key.to_owned()).await.unwrap(), None);
+            assert_eq!(f.stored(key).await, None);
         }
     }
 
@@ -552,24 +600,17 @@ mod tests {
     /// remove the PIN record: the PIN is still set afterwards and still verifies.
     #[tokio::test]
     async fn delete_pin_keeps_the_device_secret_when_the_record_cannot_be_removed() {
-        let db = Database::new_memory_db().await.unwrap();
-        let repository = FailingWrites::new(db);
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(repository.clone(), secure_storage)
-            .await
-            .unwrap();
-        manager.create(PIN).await.unwrap();
+        let repository = FailingWrites::new(Database::new_memory_db().await.unwrap());
+        let mut f = Fixture::with(repository, MockSecureStorage::new()).await;
+        f.create(PIN).await.unwrap();
 
-        repository.fail_writes(true);
-        assert!(matches!(
-            manager.delete_pin().await,
-            Err(WalletError::DBError(_))
-        ));
-        repository.fail_writes(false);
+        f.repository.fail_writes(true);
+        assert!(matches!(f.delete_pin().await, Err(WalletError::DBError(_))));
+        f.repository.fail_writes(false);
 
-        assert!(manager.secret_context.value().is_some());
+        assert!(f.manager.secret_context.value().is_some());
         assert!(matches!(
-            manager.verify_pin(PIN).await,
+            f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
         ));
     }
@@ -578,136 +619,124 @@ mod tests {
     /// reuses the device secret and starts with every attempt.
     #[tokio::test]
     async fn delete_pin_succeeds_when_the_leftovers_cannot_be_removed() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
         for _ in 1..TOTAL_ATTEMPTS {
-            manager.verify_pin(WRONG_PIN).await.unwrap();
+            f.verify_pin(WRONG_PIN).await.unwrap();
         }
 
-        secure_storage.fail_writes(true);
-        manager.delete_pin().await.unwrap();
-        secure_storage.fail_writes(false);
-        assert!(manager.secret_context.value().is_none());
+        f.secure_storage.fail_writes(true);
+        f.delete_pin().await.unwrap();
+        f.secure_storage.fail_writes(false);
+        assert!(f.manager.secret_context.value().is_none());
 
-        manager.create(NEW_PIN).await.unwrap();
+        f.create(NEW_PIN).await.unwrap();
         assert!(matches!(
-            manager.verify_pin(WRONG_PIN).await,
+            f.verify_pin(WRONG_PIN).await,
             Ok(PinAttemptResult::Failed(remaining)) if remaining == TOTAL_ATTEMPTS - 1
         ));
         assert!(matches!(
-            manager.verify_pin(NEW_PIN).await,
+            f.verify_pin(NEW_PIN).await,
             Ok(PinAttemptResult::Success)
         ));
     }
 
     #[tokio::test]
     async fn delete_pin_fails_when_pin_does_not_exist() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage).await.unwrap();
+        let mut f = Fixture::new().await;
 
         assert!(matches!(
-            manager.delete_pin().await,
+            f.delete_pin().await,
             Err(WalletError::PinError(PinError::PinNotSet))
         ));
     }
 
     #[tokio::test]
     async fn update_pin_replaces_old_pin() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
 
-        manager.update_pin(PIN, NEW_PIN).await.unwrap();
+        f.update_pin(PIN, NEW_PIN).await.unwrap();
 
         assert!(matches!(
-            manager.verify_pin(PIN).await,
+            f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Failed(_))
         ));
         assert!(matches!(
-            manager.verify_pin(NEW_PIN).await,
+            f.verify_pin(NEW_PIN).await,
             Ok(PinAttemptResult::Success)
         ));
     }
 
     #[tokio::test]
     async fn update_pin_fails_when_old_pin_is_wrong() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
 
-        let result = manager.update_pin(WRONG_PIN, NEW_PIN).await;
+        let result = f.update_pin(WRONG_PIN, NEW_PIN).await;
 
         assert!(matches!(result, Ok(PinAttemptResult::Failed(_))));
         assert!(matches!(
-            manager.verify_pin(PIN).await,
+            f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
         ));
         assert!(matches!(
-            manager.verify_pin(NEW_PIN).await,
+            f.verify_pin(NEW_PIN).await,
             Ok(PinAttemptResult::Failed(_))
         ));
     }
 
     #[tokio::test]
     async fn update_pin_fails_when_pin_does_not_exist() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage).await.unwrap();
+        let mut f = Fixture::new().await;
 
         assert!(matches!(
-            manager.update_pin(PIN, NEW_PIN).await,
+            f.update_pin(PIN, NEW_PIN).await,
             Err(WalletError::PinError(PinError::PinNotSet))
         ));
     }
 
     #[tokio::test]
     async fn pin_state_is_loaded_from_repository() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db.clone(), secure_storage.clone())
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
+
+        let reloaded = PinManager::new(f.repository.clone(), f.secure_storage.clone())
             .await
             .unwrap();
-        manager.create(PIN).await.unwrap();
 
-        let reloaded_manager = PinManager::new(db, secure_storage).await.unwrap();
-
-        assert!(reloaded_manager.secret_context.value().is_some());
-        assert!(reloaded_manager.verify_pin(PIN).await.is_ok());
+        assert!(reloaded.secret_context.value().is_some());
+        assert!(matches!(
+            reloaded.verify_pin(PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
     }
 
     #[tokio::test]
     async fn create_pin_fails_when_device_secret_cannot_be_persisted() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new_failing(false, true);
-        let manager = PinManager::new(db, secure_storage).await.unwrap();
+        let mut f = Fixture::with(
+            Database::new_memory_db().await.unwrap(),
+            MockSecureStorage::new_failing(false, true),
+        )
+        .await;
 
         assert!(matches!(
-            manager.create(PIN).await,
+            f.create(PIN).await,
             Err(WalletError::SecureStorageError(
                 SecureStorageError::WriteFailed(_)
             ))
         ));
-        assert!(manager.secret_context.value().is_none());
+        assert!(f.manager.secret_context.value().is_none());
     }
 
     #[tokio::test]
     async fn handle_pin_failed_emits_reset_signal_on_exhaustion() {
-        use rx_rust::observable::ObservableExt;
-        use std::sync::{Arc, Mutex};
-
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
 
         let received: Arc<Mutex<Vec<()>>> = Arc::new(Mutex::new(vec![]));
         let received_clone = received.clone();
-        let _sub = manager.app_reset_required().subscribe_with_callback(
+        let _sub = f.manager.app_reset_required().subscribe_with_callback(
             move |_| {
                 received_clone.lock().unwrap().push(());
             },
@@ -716,18 +745,18 @@ mod tests {
 
         // 1st and 2nd wrong attempts — no signal yet
         assert!(matches!(
-            manager.verify_pin(WRONG_PIN).await,
+            f.verify_pin(WRONG_PIN).await,
             Ok(PinAttemptResult::Failed(2))
         ));
         assert!(matches!(
-            manager.verify_pin(WRONG_PIN).await,
+            f.verify_pin(WRONG_PIN).await,
             Ok(PinAttemptResult::Failed(1))
         ));
         assert_eq!(received.lock().unwrap().len(), 0);
 
         // 3rd wrong attempt — signal fires
         assert!(matches!(
-            manager.verify_pin(WRONG_PIN).await,
+            f.verify_pin(WRONG_PIN).await,
             Ok(PinAttemptResult::Failed(0))
         ));
         assert_eq!(received.lock().unwrap().len(), 1);
@@ -737,26 +766,21 @@ mod tests {
     /// failed, or the app died first — does not hand out three fresh attempts on the next start.
     #[tokio::test]
     async fn the_exhausted_count_is_persisted_before_the_reset_is_asked_for() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
 
         for _ in 0..TOTAL_ATTEMPTS {
-            manager.verify_pin(WRONG_PIN).await.unwrap();
+            f.verify_pin(WRONG_PIN).await.unwrap();
         }
 
         assert_eq!(
-            secure_storage
-                .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
-                .await
-                .unwrap(),
+            f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await,
             Some(vec![TOTAL_ATTEMPTS])
         );
 
         // Nothing was reset here, so a further attempt asks again instead of granting more.
         assert!(matches!(
-            manager.verify_pin(WRONG_PIN).await,
+            f.verify_pin(WRONG_PIN).await,
             Ok(PinAttemptResult::Failed(0))
         ));
     }
@@ -765,28 +789,17 @@ mod tests {
     /// attempts it was meant to have used up.
     #[tokio::test]
     async fn a_count_at_the_type_maximum_does_not_wrap_around() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
 
-        secure_storage
-            .write(
-                KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(),
-                Some(vec![u8::MAX]),
-            )
-            .await
-            .unwrap();
+        f.store(KEY_NAME_NUMBER_OF_PIN_FAILED, vec![u8::MAX]).await;
 
         assert!(matches!(
-            manager.verify_pin(WRONG_PIN).await,
+            f.verify_pin(WRONG_PIN).await,
             Ok(PinAttemptResult::Failed(0))
         ));
         assert_eq!(
-            secure_storage
-                .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
-                .await
-                .unwrap(),
+            f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await,
             Some(vec![TOTAL_ATTEMPTS])
         );
     }
@@ -797,18 +810,13 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_count_is_read_as_exhausted() {
         for stored in [vec![], vec![0, 0]] {
-            let db = Database::new_memory_db().await.unwrap();
-            let secure_storage = MockSecureStorage::new();
-            let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
-            manager.create(PIN).await.unwrap();
+            let mut f = Fixture::new().await;
+            f.create(PIN).await.unwrap();
 
-            secure_storage
-                .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), Some(stored))
-                .await
-                .unwrap();
+            f.store(KEY_NAME_NUMBER_OF_PIN_FAILED, stored).await;
 
             assert!(matches!(
-                manager.verify_pin(WRONG_PIN).await,
+                f.verify_pin(WRONG_PIN).await,
                 Ok(PinAttemptResult::Failed(0))
             ));
         }
@@ -818,27 +826,16 @@ mod tests {
     /// data is locked under it, so a fresh secret would lock the user out for good.
     #[tokio::test]
     async fn a_device_secret_of_the_wrong_length_is_reported() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
 
-        secure_storage
-            .write(KEY_NAME_DEVICE_SECRET.to_owned(), Some(vec![0x11; 31]))
-            .await
-            .unwrap();
+        f.store(KEY_NAME_DEVICE_SECRET, vec![0x11; 31]).await;
 
         assert!(matches!(
-            manager.verify_pin(PIN).await,
+            f.verify_pin(PIN).await,
             Err(WalletError::PinError(PinError::CorruptedPinData))
         ));
-        assert_eq!(
-            secure_storage
-                .read(KEY_NAME_DEVICE_SECRET.to_owned())
-                .await
-                .unwrap(),
-            Some(vec![0x11; 31])
-        );
+        assert_eq!(f.stored(KEY_NAME_DEVICE_SECRET).await, Some(vec![0x11; 31]));
     }
 
     /// Stored PIN data that cannot be read is reported, not asserted: a panic would happen on
@@ -858,74 +855,44 @@ mod tests {
 
     #[tokio::test]
     async fn verify_pin_clears_failed_count_on_success() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
 
         // 1st wrong attempt → remaining attempts = 2
         assert!(matches!(
-            manager.verify_pin(WRONG_PIN).await,
+            f.verify_pin(WRONG_PIN).await,
             Ok(PinAttemptResult::Failed(2))
         ));
-        assert_eq!(
-            secure_storage
-                .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
-                .await
-                .unwrap()
-                .unwrap(),
-            vec![1]
-        );
+        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, Some(vec![1]));
 
         // Correct pin → clears the count
         assert!(matches!(
-            manager.verify_pin(PIN).await,
+            f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
         ));
-        assert_eq!(
-            secure_storage
-                .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
 
         // Wrong again → counting restarts from 3
         assert!(matches!(
-            manager.verify_pin(WRONG_PIN).await,
+            f.verify_pin(WRONG_PIN).await,
             Ok(PinAttemptResult::Failed(2))
         ));
     }
 
     #[tokio::test]
     async fn update_pin_failures_increment_failed_count_and_success_clears() {
-        let db = Database::new_memory_db().await.unwrap();
-        let secure_storage = MockSecureStorage::new();
-        let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
-        manager.create(PIN).await.unwrap();
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
 
         // Update with wrong pin → remaining attempts = 2
         assert!(matches!(
-            manager.update_pin(WRONG_PIN, NEW_PIN).await,
+            f.update_pin(WRONG_PIN, NEW_PIN).await,
             Ok(PinAttemptResult::Failed(2))
         ));
-        assert_eq!(
-            secure_storage
-                .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
-                .await
-                .unwrap()
-                .unwrap(),
-            vec![1]
-        );
+        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, Some(vec![1]));
 
         // Update with correct old pin → clears the count
-        manager.update_pin(PIN, NEW_PIN).await.unwrap();
-        assert_eq!(
-            secure_storage
-                .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
-                .await
-                .unwrap(),
-            None
-        );
+        f.update_pin(PIN, NEW_PIN).await.unwrap();
+        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
     }
 }
