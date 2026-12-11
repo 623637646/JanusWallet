@@ -216,12 +216,7 @@ where
         Ok(remaining)
     }
 
-    async fn reset_pin_failed_count(&self) -> Result<(), SecureStorageError> {
-        self.secure_storage
-            .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), Some(vec![0]))
-            .await
-    }
-
+    /// Clears the failure count. An absent count is zero, so there is no other way to reset it.
     async fn remove_pin_failed_count(&self) -> Result<(), SecureStorageError> {
         self.secure_storage
             .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), None)
@@ -310,7 +305,7 @@ where
             let remaining_attempts = self.handle_pin_failed().await?;
             return Ok(PinAttemptResult::Failed(remaining_attempts));
         }
-        self.reset_pin_failed_count().await?;
+        self.remove_pin_failed_count().await?;
 
         let mut model = pin::Model::default();
         model.secret_context_data = Some(secret_context.to_bytes());
@@ -320,7 +315,7 @@ where
         Ok(PinAttemptResult::Success)
     }
 
-    /// Checks `pin`; success resets the failure counter.
+    /// Checks `pin`; success clears the failure counter.
     pub async fn verify_pin(&self, pin: &[u8]) -> Result<PinAttemptResult, WalletError> {
         let Some(secret_context) = self.secret_context.value() else {
             return Err(PinError::PinNotSet.into());
@@ -330,7 +325,7 @@ where
             secret_context.verify_pin(pin, &device_secret)
         };
         if verified {
-            self.reset_pin_failed_count().await?;
+            self.remove_pin_failed_count().await?;
             Ok(PinAttemptResult::Success)
         } else {
             let remaining_attempts = self.handle_pin_failed().await?;
@@ -853,7 +848,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verify_pin_resets_failed_count_on_success() {
+    async fn verify_pin_clears_failed_count_on_success() {
         let db = Database::new_memory_db().await.unwrap();
         let secure_storage = MockSecureStorage::new();
         let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
@@ -873,7 +868,7 @@ mod tests {
             vec![1]
         );
 
-        // Correct pin → resets count to 0
+        // Correct pin → clears the count
         assert!(matches!(
             manager.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
@@ -882,9 +877,8 @@ mod tests {
             secure_storage
                 .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
                 .await
-                .unwrap()
                 .unwrap(),
-            vec![0]
+            None
         );
 
         // Wrong again → counting restarts from 3
@@ -895,7 +889,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_pin_failures_increment_failed_count_and_success_resets() {
+    async fn update_pin_failures_increment_failed_count_and_success_clears() {
         let db = Database::new_memory_db().await.unwrap();
         let secure_storage = MockSecureStorage::new();
         let manager = PinManager::new(db, secure_storage.clone()).await.unwrap();
@@ -915,15 +909,14 @@ mod tests {
             vec![1]
         );
 
-        // Update with correct old pin → resets count to 0
+        // Update with correct old pin → clears the count
         manager.update_pin(PIN, NEW_PIN).await.unwrap();
         assert_eq!(
             secure_storage
                 .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
                 .await
-                .unwrap()
                 .unwrap(),
-            vec![0]
+            None
         );
     }
 }
