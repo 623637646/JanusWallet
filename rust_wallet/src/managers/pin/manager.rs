@@ -9,9 +9,8 @@ use thiserror::Error;
 
 /// A PIN operation the current [`PinStatus`], which it carries, does not allow.
 ///
-/// Creating needs [`PinStatus::NotSet`]; verifying, updating and deleting need
-/// [`PinStatus::Enabled`]. [`PinStatus::Corrupted`] allows none of them: only a full app reset
-/// gets out of it.
+/// Creating needs [`PinStatus::NotSet`]; verifying and updating need [`PinStatus::Enabled`];
+/// [`PinStatus::Unreadable`] allows none of them.
 #[derive(Error, Debug)]
 #[error("Not allowed while the PIN is {0:?}")]
 pub struct PinStatusError(pub PinStatus);
@@ -30,13 +29,15 @@ pub enum PinStatus {
     /// No PIN record is stored.
     NotSet,
 
-    /// A PIN is set and its record is intact.
+    /// A PIN is set.
     Enabled,
 
-    /// A PIN record is stored but cannot be read. Nothing it protects can be recovered: the UI
-    /// is to offer a full app reset, after which the user restores the wallet from its recovery
-    /// phrase. Every PIN operation fails with [`PinStatusError`] until then.
-    Corrupted,
+    /// The record could not be loaded: secure storage failed to read it, or it does not decode.
+    /// The app cannot know its PIN, so it offers nothing but a retry
+    /// ([`WalletApp::retry_loading`](crate::app::WalletApp::retry_loading)), for a failure that
+    /// may pass, and a full reset, which only the user decides. Every PIN operation fails with
+    /// [`PinStatusError`] meanwhile, so nothing is written over the record.
+    Unreadable,
 }
 
 /// The PIN record in secure storage, as last loaded or written.
@@ -44,7 +45,7 @@ pub enum PinStatus {
 pub enum PinRecord {
     Missing,
     Valid(SecretContext),
-    Corrupted,
+    Unreadable,
 }
 
 /// What [`PinManager::pin_status`] returns: the [`PinStatus`] of the record, which a consumer
@@ -69,10 +70,9 @@ pub(crate) const TOTAL_ATTEMPTS: u8 = 3;
 /// there is no state in which part of the PIN is stored and part is not. Secure storage keeps
 /// it on this device only; it is never in the database or in a backup.
 ///
-/// A record that is stored but cannot be read is [`PinStatus::Corrupted`]: whatever it
-/// protected is lost, so the answer is a full app reset and a restore from the recovery phrase,
-/// not a repair. A secure storage that cannot be *read* is not that: it may only be locked or
-/// busy, so the error is returned and nothing is reset.
+/// A record that cannot be loaded, because secure storage fails to read it or it does not
+/// decode, is [`PinStatus::Unreadable`]: the app asks the user to retry, or for a full reset and
+/// a restore from the recovery phrase, never for a repair.
 ///
 /// There is no way to remove the PIN on its own. It locks the key to everything it protects, so
 /// removing it would leave that data unreadable but still stored: it goes only with that data,
@@ -112,7 +112,7 @@ pub(crate) const TOTAL_ATTEMPTS: u8 = 3;
 ///
 /// Deliberately not done: it matters only once the device itself is compromised, while it costs
 /// a native plugin per platform, and such a key can be invalidated by the OS (a biometric or
-/// passcode change), which would strand the record as [`PinStatus::Corrupted`].
+/// passcode change), which would leave the record unreadable and the wallet to be reset.
 ///
 /// Owned by `WalletApp`, which lends it secure storage on every call. Every method that changes
 /// PIN state takes `&mut self`, so two of them can never interleave. Use it through `WalletApp`'s
@@ -124,22 +124,32 @@ pub struct PinManager {
 }
 
 impl PinManager {
-    /// Loads the PIN record. A read error is returned, not taken for a corrupted record: the
-    /// storage may only be unavailable for now, and a corrupted record leads to a reset.
-    pub(crate) async fn new(secure_storage: &impl SecureStorage) -> Result<Self, WalletError> {
-        let record = match secure_storage.read(KEY_NAME_PIN_RECORD.to_owned()).await? {
-            None => PinRecord::Missing,
-            Some(bytes) => match SecretContext::from_bytes(&bytes) {
-                Some(secret_context) => PinRecord::Valid(secret_context),
-                None => {
-                    log::error!("The stored PIN record cannot be read; a reset is required");
-                    PinRecord::Corrupted
-                }
-            },
-        };
-        Ok(Self {
-            record: Published::new(record),
-        })
+    /// Loads the PIN record. One that cannot be loaded is [`PinStatus::Unreadable`], not an
+    /// error: the app still starts, to offer the way out.
+    pub(crate) async fn new(secure_storage: &impl SecureStorage) -> Self {
+        Self {
+            record: Published::new(load_record(secure_storage).await),
+        }
+    }
+
+    /// Loads the record again while it is [`PinStatus::Unreadable`]; a [`PinStatusError`] if it
+    /// still cannot be loaded. The status changes only on success, and reaches the subscribers
+    /// already there.
+    pub(crate) async fn retry_loading(
+        &mut self,
+        secure_storage: &impl SecureStorage,
+    ) -> Result<(), PinStatusError> {
+        if self.status() != PinStatus::Unreadable {
+            return Ok(());
+        }
+        match load_record(secure_storage).await {
+            PinRecord::Unreadable => Err(PinStatusError(PinStatus::Unreadable)),
+            record => {
+                self.record.set(record);
+                log::info!("PIN record loaded on retry");
+                Ok(())
+            }
+        }
     }
 
     /// The status of the PIN; replays the latest value.
@@ -237,6 +247,24 @@ impl PinManager {
     }
 }
 
+/// Reads and decodes the PIN record; [`PinRecord::Unreadable`], logged, if either fails.
+async fn load_record(secure_storage: &impl SecureStorage) -> PinRecord {
+    match secure_storage.read(KEY_NAME_PIN_RECORD.to_owned()).await {
+        Ok(None) => PinRecord::Missing,
+        Ok(Some(bytes)) => match SecretContext::from_bytes(&bytes) {
+            Some(secret_context) => PinRecord::Valid(secret_context),
+            None => {
+                log::error!("The stored PIN record does not decode");
+                PinRecord::Unreadable
+            }
+        },
+        Err(error) => {
+            log::error!("The PIN record cannot be read: {error}");
+            PinRecord::Unreadable
+        }
+    }
+}
+
 /// Stores `secret_context` as the PIN record, in one write.
 async fn write_record(
     secure_storage: &mut impl SecureStorage,
@@ -325,7 +353,7 @@ fn pin_status(record: PinRecord) -> PinStatus {
     match record {
         PinRecord::Missing => PinStatus::NotSet,
         PinRecord::Valid(_) => PinStatus::Enabled,
-        PinRecord::Corrupted => PinStatus::Corrupted,
+        PinRecord::Unreadable => PinStatus::Unreadable,
     }
 }
 
@@ -352,7 +380,7 @@ mod tests {
         }
 
         async fn with(secure_storage: MockSecureStorage) -> Self {
-            let manager = PinManager::new(&secure_storage).await.unwrap();
+            let manager = PinManager::new(&secure_storage).await;
             Self {
                 secure_storage,
                 manager,
@@ -576,7 +604,7 @@ mod tests {
             f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
         ));
-        let mut reloaded = PinManager::new(&f.secure_storage).await.unwrap();
+        let mut reloaded = PinManager::new(&f.secure_storage).await;
         assert!(matches!(
             reloaded.verify_pin(&mut f.secure_storage, PIN).await,
             Ok(PinAttemptResult::Success)
@@ -600,7 +628,7 @@ mod tests {
         let mut f = Fixture::new().await;
         f.create(PIN).await.unwrap();
 
-        let mut reloaded = PinManager::new(&f.secure_storage).await.unwrap();
+        let mut reloaded = PinManager::new(&f.secure_storage).await;
 
         assert_eq!(reloaded.status(), PinStatus::Enabled);
         assert!(matches!(
@@ -609,24 +637,29 @@ mod tests {
         ));
     }
 
-    /// A storage that cannot be read may only be locked or busy: that is an error to report, not
-    /// a corrupted record, which would lead to a reset.
+    /// A record that cannot be read is unreadable, and stays so until a retry can read it.
     #[tokio::test]
-    async fn a_read_failure_on_load_is_an_error_not_a_corrupted_record() {
-        let secure_storage = MockSecureStorage::new_failing(true, false);
+    async fn a_record_that_cannot_be_read_is_unreadable_until_a_retry_reads_it() {
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
+        f.secure_storage.fail_reads(true);
+        let mut reloaded = PinManager::new(&f.secure_storage).await;
 
+        assert_eq!(reloaded.status(), PinStatus::Unreadable);
         assert!(matches!(
-            PinManager::new(&secure_storage).await,
-            Err(WalletError::SecureStorageError(
-                SecureStorageError::ReadFailed(_)
-            ))
+            reloaded.retry_loading(&f.secure_storage).await,
+            Err(PinStatusError(PinStatus::Unreadable))
         ));
+
+        f.secure_storage.fail_reads(false);
+        reloaded.retry_loading(&f.secure_storage).await.unwrap();
+        assert_eq!(reloaded.status(), PinStatus::Enabled);
     }
 
-    /// A record that is stored but does not parse is corrupted: every PIN operation refuses it,
-    /// nothing is counted, and the record is left for the reset to remove.
+    /// A record that does not decode is unreadable: every PIN operation refuses it, and nothing
+    /// is written, neither over the record nor to the failure count.
     #[tokio::test]
-    async fn a_corrupted_record_is_reported_and_left_alone() {
+    async fn a_record_that_does_not_decode_is_unreadable_and_left_alone() {
         let mut secure_storage = MockSecureStorage::new();
         secure_storage
             .write(
@@ -637,30 +670,26 @@ mod tests {
             .unwrap();
         let mut f = Fixture::with(secure_storage).await;
 
-        assert_eq!(f.status(), PinStatus::Corrupted);
+        assert_eq!(f.status(), PinStatus::Unreadable);
+        assert!(matches!(
+            f.create(PIN).await,
+            Err(WalletError::PinStatusError(PinStatusError(
+                PinStatus::Unreadable
+            )))
+        ));
         for result in [f.verify_pin(PIN).await, f.update_pin(PIN, NEW_PIN).await] {
             assert!(matches!(
                 result,
                 Err(WalletError::PinStatusError(PinStatusError(
-                    PinStatus::Corrupted
+                    PinStatus::Unreadable
                 )))
             ));
         }
-        assert!(matches!(
-            f.create(PIN).await,
-            Err(WalletError::PinStatusError(PinStatusError(
-                PinStatus::Corrupted
-            )))
-        ));
         assert_eq!(
             f.stored(KEY_NAME_PIN_RECORD).await,
             Some(b"not a record".to_vec())
         );
         assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
-
-        // The reset is the way out.
-        f.manager.reset_to_default();
-        assert_eq!(f.status(), PinStatus::NotSet);
     }
 
     #[tokio::test]

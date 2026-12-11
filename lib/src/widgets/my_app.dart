@@ -4,17 +4,20 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../rust/api/app_mode.dart';
+import '../rust/api/pin.dart';
 import '../rust/utils/never.dart';
 import '../utils/app_context.dart';
 import '../utils/design_tokens.dart';
 import 'common/rust_stream_builder.dart';
 import 'common/loading_overlay.dart';
 import 'onboarding_screen.dart';
+import 'reset_required_screen.dart';
 import 'cold_wallet_home.dart';
 import 'hot_wallet_home.dart';
 
 /// Root widget: waits for [appContextProvider], then renders the
-/// `MaterialApp` for the current [AppMode] and animates mode switches.
+/// `MaterialApp` for the current [AppMode] and animates mode switches, or the
+/// reset screen while the PIN record cannot be loaded.
 ///
 /// ```dart
 /// runApp(const ProviderScope(child: MyApp()));
@@ -42,18 +45,38 @@ class MyApp extends ConsumerWidget {
         ),
       ),
       data: (rustContext) {
-        return RustStreamBuilder<AppMode, BridgeNever>(
+        // A PIN record the app cannot load replaces the whole app with the
+        // reset screen, whatever the mode: nothing else can work then.
+        return RustStreamBuilder<PinStatus, BridgeNever>(
           subscriptionBuilder: (rustContext, onNext, onTermination) =>
-              rustContext.appModeStream(
+              rustContext.pinStatusStream(
                 onNext: onNext,
                 onTermination: onTermination,
               ),
-          errorBuilder: (context, error) => _buildApp(
-            mode: AppMode.init,
-            home: _BootstrapErrorScreen(message: 'Error: $error'),
-          ),
-          builder: (context, mode) {
-            return AppModeRevealSwitcher(mode: mode);
+          builder: (context, pinStatus) {
+            switch (pinStatus) {
+              case PinStatus.unreadable:
+                return _buildApp(
+                  mode: AppMode.init,
+                  home: const ResetRequiredScreen(),
+                );
+              case PinStatus.notSet:
+              case PinStatus.enabled:
+                return RustStreamBuilder<AppMode, BridgeNever>(
+                  subscriptionBuilder: (rustContext, onNext, onTermination) =>
+                      rustContext.appModeStream(
+                        onNext: onNext,
+                        onTermination: onTermination,
+                      ),
+                  errorBuilder: (context, error) => _buildApp(
+                    mode: AppMode.init,
+                    home: _BootstrapErrorScreen(message: 'Error: $error'),
+                  ),
+                  builder: (context, mode) {
+                    return AppModeRevealSwitcher(mode: mode);
+                  },
+                );
+            }
           },
         );
       },

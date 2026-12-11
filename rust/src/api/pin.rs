@@ -19,22 +19,28 @@ pub enum _PinAttemptResult {
 pub enum _PinStatus {
     NotSet,
     Enabled,
-    /// The stored PIN data cannot be read; only a full reset gets out of it.
-    Corrupted,
+    /// The PIN record cannot be loaded; the UI offers [`Context::retry_loading`] and
+    /// [`Context::reset_app`], and nothing else.
+    Unreadable,
 }
 
 // PINs arrive as owned `Vec<u8>`, not `&[u8]`: the bridge decodes each argument into a buffer
 // of its own, and taking it by value is the only way to wrap that buffer in `Zeroizing` so it is
 // wiped once the call ends. The bridge's own transfer buffer is out of reach either way.
 impl Context {
-    /// Streams the [`PinStatus`], replaying the latest value. On `PinStatus.corrupted` the UI
-    /// offers [`reset_app`](Context::reset_app).
+    /// Streams the [`PinStatus`], replaying the latest value.
     pub async fn pin_status_stream(
         &self,
         on_next: impl Fn(PinStatus) -> DartFnFuture<()> + Send + 'static,
         on_termination: impl FnOnce(Option<BridgeNever>) -> DartFnFuture<()> + Send + 'static,
     ) -> BridgeSubscription {
         bridge_state_stream(self.wallet_app.pin_status(), on_next, on_termination)
+    }
+
+    /// Loads the PIN record again after it could not be loaded; throws if it still cannot be.
+    pub async fn retry_loading(&mut self) -> anyhow::Result<()> {
+        self.wallet_app.retry_loading().await?;
+        Ok(())
     }
 
     /// Sets the initial PIN. `pin` is the raw digit list (e.g. `[1,2,3,4,5,6]`).

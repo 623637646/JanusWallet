@@ -126,8 +126,7 @@ pub(crate) mod mock_secure_storage {
     pub(crate) struct MockSecureStorage {
         data: HashMap<String, Vec<u8>>,
         read_failure: bool,
-        write_failure: bool,
-        /// Keys whose writes fail even while `write_failure` is off.
+        /// Keys whose writes fail.
         failing_keys: HashSet<String>,
     }
 
@@ -136,12 +135,9 @@ pub(crate) mod mock_secure_storage {
             Self::default()
         }
 
-        pub(crate) fn new_failing(read_failure: bool, write_failure: bool) -> Self {
-            Self {
-                read_failure,
-                write_failure,
-                ..Self::default()
-            }
+        /// Makes every later read fail, or succeed again.
+        pub(crate) fn fail_reads(&mut self, fail: bool) {
+            self.read_failure = fail;
         }
 
         /// Makes every later write to `key` fail, or succeed again.
@@ -160,7 +156,7 @@ pub(crate) mod mock_secure_storage {
             key: String,
             data: Option<Vec<u8>>,
         ) -> Result<(), SecureStorageError> {
-            if self.write_failure || self.failing_keys.contains(&key) {
+            if self.failing_keys.contains(&key) {
                 return Err(SecureStorageError::WriteFailed("write denied".to_owned()));
             }
             match data {

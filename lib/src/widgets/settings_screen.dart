@@ -3,16 +3,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../rust/api/pin.dart';
 import '../rust/utils/never.dart';
-import '../utils/app_context.dart';
 import '../utils/design_tokens.dart';
-import '../utils/logger.dart';
 import 'common/language_selection_bottom_sheet.dart';
 import 'common/localized_text.dart';
 import 'common/pin_bottom_sheet.dart';
+import 'common/reset_wallet_dialog.dart';
 import 'common/rust_stream_builder.dart';
 
 /// Settings: language, create/modify PIN, and full app reset (with a
-/// confirmation dialog). Damaged PIN data turns the PIN row into a reset.
+/// confirmation dialog).
 ///
 /// ```dart
 /// Navigator.of(context).push(
@@ -65,85 +64,8 @@ class SettingsScreen extends ConsumerWidget {
     );
   }
 
-  /// Asks for confirmation, then wipes the wallet. [messageKey] is the
-  /// warning shown: the plain reset, or the one for damaged PIN data.
-  Future<void> _confirmAndResetApp(
-    BuildContext context,
-    WidgetRef ref, {
-    required String messageKey,
-  }) async {
-    final tokens = DesignTheme.of(context);
-    // Read before the dialog: `ref` must not be used after an async gap, when
-    // this screen may already be gone.
-    final appContext = ref.appContext;
-    final bool? confirmReset = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: tokens.colors.canvasParchment,
-        shape: RoundedRectangleBorder(borderRadius: DesignTokens.rounded.md),
-        title: Row(
-          children: [
-            Icon(
-              Icons.warning_amber_rounded,
-              color: tokens.colors.danger,
-              size: 28.0,
-            ),
-            SizedBox(width: DesignTokens.spacing.xs),
-            LocalizedText(
-              'settings-reset-warning-title',
-              style: DesignTokens.typography.bodyStrong.copyWith(
-                color: tokens.colors.ink,
-                fontSize: 18.0,
-              ),
-            ),
-          ],
-        ),
-        content: LocalizedText(
-          messageKey,
-          style: DesignTokens.typography.body.copyWith(
-            color: tokens.colors.ink,
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: LocalizedText(
-              'settings-reset-warning-cancel',
-              style: DesignTokens.typography.buttonUtility.copyWith(
-                color: tokens.colors.bodyMuted,
-              ),
-            ),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: LocalizedText(
-              'settings-reset-warning-confirm',
-              style: DesignTokens.typography.buttonUtility.copyWith(
-                color: tokens.colors.danger,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmReset == true) {
-      try {
-        await appContext.resetApp();
-      } catch (e, s) {
-        logger.e('Failed to reset the app', error: e, stackTrace: s);
-      }
-    }
-  }
-
-  /// The PIN row: create or modify the PIN, or, when its stored data is
-  /// damaged, the way out, which is a full reset.
-  Widget _buildPinItem(
-    BuildContext context,
-    WidgetRef ref,
-    PinStatus pinStatus,
-  ) {
+  /// The PIN row: create the PIN, or modify the one that is set.
+  Widget _buildPinItem(BuildContext context, PinStatus pinStatus) {
     switch (pinStatus) {
       case PinStatus.notSet:
         return _buildSettingItem(
@@ -161,17 +83,9 @@ class SettingsScreen extends ConsumerWidget {
           onTap: () =>
               PinBottomSheet.show(context, mode: PinBottomSheetMode.modify),
         );
-      case PinStatus.corrupted:
-        return _buildSettingItem(
-          context,
-          icon: Icons.error_outline,
-          titleKey: 'settings-pin-corrupted',
-          onTap: () => _confirmAndResetApp(
-            context,
-            ref,
-            messageKey: 'settings-pin-corrupted-message',
-          ),
-        );
+      case PinStatus.unreadable:
+        // Never shown: `MyApp` replaces the whole app with the reset screen.
+        return const SizedBox.shrink();
     }
   }
 
@@ -219,17 +133,14 @@ class SettingsScreen extends ConsumerWidget {
                     onTap: () => LanguageSelectionBottomSheet.show(context),
                   ),
                   SizedBox(height: DesignTokens.spacing.md),
-                  _buildPinItem(context, ref, pinStatus),
+                  _buildPinItem(context, pinStatus),
                   SizedBox(height: DesignTokens.spacing.md),
                   _buildSettingItem(
                     context,
                     icon: Icons.restart_alt_outlined,
                     titleKey: 'settings-reset-wallet-mode',
-                    onTap: () => _confirmAndResetApp(
-                      context,
-                      ref,
-                      messageKey: 'settings-reset-warning-message',
-                    ),
+                    onTap: () =>
+                        ResetWalletDialog.confirmAndReset(context, ref),
                   ),
                 ],
               );

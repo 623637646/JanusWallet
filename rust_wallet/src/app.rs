@@ -78,6 +78,12 @@ impl WalletApp {
     /// an uninstall), and without the database it was kept beside, it belongs to nothing: a PIN
     /// left there would lock an empty wallet. Cleared first, so a crash before the database exists
     /// clears it again on the next start.
+    ///
+    /// A PIN record that cannot be loaded does not stop the start: the PIN comes up
+    /// [`PinStatus::Unreadable`]. Only a failure to clear secure storage on a fresh install, or
+    /// to open the database, is returned.
+    ///
+    /// [`PinStatus::Unreadable`]: crate::managers::pin::manager::PinStatus::Unreadable
     #[builder]
     pub async fn new(
         working_dir: PathBuf,
@@ -97,7 +103,7 @@ impl WalletApp {
         let database = Database::new(working_dir).await?;
         let app_mode_manager = AppModeManager::new(&database).await?;
         let localization_manager = LocalizationManager::new(&database).await?;
-        let pin_manager = PinManager::new(&secure_storage).await?;
+        let pin_manager = PinManager::new(&secure_storage).await;
 
         Ok(Self {
             database,
@@ -182,11 +188,23 @@ impl WalletApp {
 
 /// PIN.
 impl WalletApp {
-    /// The status of the PIN; replays the latest value. On
-    /// [`PinStatus::Corrupted`](crate::managers::pin::manager::PinStatus::Corrupted) the UI offers
+    /// The status of the PIN; replays the latest value. While it is
+    /// [`PinStatus::Unreadable`] the UI offers only [`retry_loading`](Self::retry_loading) and
     /// [`reset_app`](Self::reset_app).
+    ///
+    /// [`PinStatus::Unreadable`]: crate::managers::pin::manager::PinStatus::Unreadable
     pub fn pin_status(&self) -> PinStatusObservable {
         self.pin_manager.pin_status()
+    }
+
+    /// Loads the PIN record again after it could not be loaded, for a failure that may pass,
+    /// such as secure storage busy for a moment. An error if it still cannot be loaded.
+    pub async fn retry_loading(&mut self) -> Result<(), WalletError> {
+        self.pin_manager
+            .retry_loading(&self.secure_storage)
+            .await
+            .inspect_err(|error| log::warn!("Retried loading the PIN record: {error}"))?;
+        Ok(())
     }
 
     /// Sets the initial PIN. Fails if one exists.
@@ -274,7 +292,7 @@ impl WalletApp {
 mod tests {
     use super::*;
     use crate::{
-        managers::pin::manager::{KEY_NAME_PIN_RECORD, PinStatus, TOTAL_ATTEMPTS},
+        managers::pin::manager::{KEY_NAME_PIN_RECORD, PinStatus, PinStatusError, TOTAL_ATTEMPTS},
         storage::secure_storage::SecureStorageError,
     };
     use rx_rust::observable::ObservableExt;
@@ -282,14 +300,23 @@ mod tests {
         path::Path,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicU32, Ordering},
+            atomic::{AtomicBool, AtomicU32, Ordering},
         },
     };
 
     const PIN: &[u8] = b"123456";
     const WRONG_PIN: &[u8] = b"111111";
 
-    type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+    /// Secure storage for the tests: its entries, and switches that make every read, or every
+    /// clean, fail.
+    #[derive(Default)]
+    struct FakeStore {
+        entries: Mutex<HashMap<String, Vec<u8>>>,
+        fail_reads: AtomicBool,
+        fail_cleans: AtomicBool,
+    }
+
+    type Store = Arc<FakeStore>;
 
     /// A directory of its own for one test's database. Numbered, not timestamped: on macOS the
     /// clock ticks in microseconds, so tests running in parallel could get the same time.
@@ -315,7 +342,7 @@ mod tests {
         let (writer_store, reader_store, cleaner_store) =
             (store.clone(), store.clone(), store.clone());
         let writer: SecureStorageWriter = Box::new(move |key, data| {
-            let mut store = writer_store.lock().unwrap();
+            let mut store = writer_store.entries.lock().unwrap();
             match data {
                 Some(data) => store.insert(key, data),
                 None => store.remove(&key),
@@ -323,12 +350,21 @@ mod tests {
             Box::pin(async { Ok(()) })
         });
         let reader: SecureStorageReader = Box::new(move |key| {
-            let value = reader_store.lock().unwrap().get(&key).cloned();
-            Box::pin(async move { Ok::<_, SecureStorageError>(value) })
+            let result = if reader_store.fail_reads.load(Ordering::Relaxed) {
+                Err(SecureStorageError::ReadFailed("unavailable".to_owned()))
+            } else {
+                Ok(reader_store.entries.lock().unwrap().get(&key).cloned())
+            };
+            Box::pin(async move { result })
         });
         let cleaner: SecureStorageCleaner = Box::new(move || {
-            cleaner_store.lock().unwrap().clear();
-            Box::pin(async { Ok(()) })
+            let result = if cleaner_store.fail_cleans.load(Ordering::Relaxed) {
+                Err(SecureStorageError::CleanFailed("unavailable".to_owned()))
+            } else {
+                cleaner_store.entries.lock().unwrap().clear();
+                Ok(())
+            };
+            Box::pin(async move { result })
         });
         WalletApp::builder()
             .working_dir(dir.to_owned())
@@ -376,7 +412,7 @@ mod tests {
         assert_eq!(current!(app.pin_status()), PinStatus::NotSet);
         assert_eq!(current!(app.app_mode()), AppMode::Init);
         assert_eq!(current!(app.language()), None);
-        assert!(store.lock().unwrap().is_empty());
+        assert!(store.entries.lock().unwrap().is_empty());
 
         // The wallet is usable again from scratch.
         app.create_pin(PIN).await.unwrap();
@@ -399,7 +435,7 @@ mod tests {
 
         app.reset_app().await.unwrap();
 
-        let restarted = PinManager::new(&app.secure_storage).await.unwrap();
+        let restarted = PinManager::new(&app.secure_storage).await;
         assert_eq!(current!(restarted.pin_status()), PinStatus::NotSet);
         let restarted = AppModeManager::new(&app.database).await.unwrap();
         assert_eq!(current!(restarted.app_mode()), AppMode::Init);
@@ -407,27 +443,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A PIN record that cannot be read does not stop the app from starting: it reports the PIN
-    /// as corrupted, refuses it, and a reset brings the wallet back to a fresh start.
+    /// A PIN record that does not decode does not stop the app from starting; a retry cannot
+    /// help it, and a reset brings the wallet back to a fresh start. That every PIN operation is
+    /// refused meanwhile, writing nothing, is `PinManager`'s to test.
     #[tokio::test]
-    async fn a_corrupted_pin_record_starts_the_app_and_a_reset_clears_it() {
+    async fn a_pin_record_that_does_not_decode_asks_for_a_reset() {
         let store = Store::default();
         let (app, dir) = app(&store).await;
         drop(app);
         store
+            .entries
             .lock()
             .unwrap()
             .insert(KEY_NAME_PIN_RECORD.to_owned(), b"not a record".to_vec());
         let mut app = open(&dir, &store).await;
 
-        assert_eq!(current!(app.pin_status()), PinStatus::Corrupted);
-        assert!(app.verify_pin(PIN).await.is_err());
+        assert_eq!(current!(app.pin_status()), PinStatus::Unreadable);
+        // Retrying cannot help a record that does not decode.
+        assert!(app.retry_loading().await.is_err());
+        assert_eq!(current!(app.pin_status()), PinStatus::Unreadable);
 
         app.reset_app().await.unwrap();
 
         assert_eq!(current!(app.pin_status()), PinStatus::NotSet);
-        assert!(store.lock().unwrap().is_empty());
+        assert!(store.entries.lock().unwrap().is_empty());
         app.create_pin(PIN).await.unwrap();
+        assert!(matches!(
+            app.verify_pin(PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A read that fails at startup asks for a reset too, but resets nothing: once secure storage
+    /// reads again, a retry brings back the PIN that was there.
+    #[tokio::test]
+    async fn a_failed_read_at_startup_asks_for_a_reset_and_a_retry_recovers() {
+        let store = Store::default();
+        let (mut app, dir) = app(&store).await;
+        app.create_pin(PIN).await.unwrap();
+        drop(app);
+
+        store.fail_reads.store(true, Ordering::Relaxed);
+        let mut app = open(&dir, &store).await;
+        assert_eq!(current!(app.pin_status()), PinStatus::Unreadable);
+        assert!(app.retry_loading().await.is_err());
+
+        store.fail_reads.store(false, Ordering::Relaxed);
+        app.retry_loading().await.unwrap();
+
+        assert_eq!(current!(app.pin_status()), PinStatus::Enabled);
         assert!(matches!(
             app.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
@@ -450,7 +516,7 @@ mod tests {
         let (app, dir) = app(&store).await;
 
         assert_eq!(current!(app.pin_status()), PinStatus::NotSet);
-        assert!(store.lock().unwrap().is_empty());
+        assert!(store.entries.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -470,6 +536,76 @@ mod tests {
             app.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
         ));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The UI subscribes once and keeps listening, so a successful retry must reach the
+    /// subscriptions made before it, not only new ones.
+    #[tokio::test]
+    async fn subscribers_follow_a_successful_retry() {
+        let store = Store::default();
+        let (mut app, dir) = app(&store).await;
+        app.create_pin(PIN).await.unwrap();
+        drop(app);
+        store.fail_reads.store(true, Ordering::Relaxed);
+        let mut app = open(&dir, &store).await;
+
+        let pin_statuses = Arc::new(Mutex::new(Vec::new()));
+        let seen = pin_statuses.clone();
+        let _pin_subscription = app
+            .pin_status()
+            .subscribe_with_callback(move |status| seen.lock().unwrap().push(status), |_| {});
+
+        store.fail_reads.store(false, Ordering::Relaxed);
+        app.retry_loading().await.unwrap();
+
+        assert_eq!(
+            *pin_statuses.lock().unwrap(),
+            [PinStatus::Unreadable, PinStatus::Enabled]
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A reset that cannot clear secure storage has not happened: the app still asks for one,
+    /// the record it could not load is still there, and PIN operations are still refused.
+    #[tokio::test]
+    async fn a_failed_reset_keeps_asking_for_a_reset() {
+        let store = Store::default();
+        let (app, dir) = app(&store).await;
+        drop(app);
+        store
+            .entries
+            .lock()
+            .unwrap()
+            .insert(KEY_NAME_PIN_RECORD.to_owned(), b"not a record".to_vec());
+        let mut app = open(&dir, &store).await;
+
+        store.fail_cleans.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            app.reset_app().await,
+            Err(WalletError::SecureStorageError(
+                SecureStorageError::CleanFailed(_)
+            ))
+        ));
+
+        assert_eq!(current!(app.pin_status()), PinStatus::Unreadable);
+        assert_eq!(
+            store.entries.lock().unwrap().get(KEY_NAME_PIN_RECORD),
+            Some(&b"not a record".to_vec())
+        );
+        assert!(matches!(
+            app.create_pin(PIN).await,
+            Err(WalletError::PinStatusError(PinStatusError(
+                PinStatus::Unreadable
+            )))
+        ));
+
+        // Once secure storage can be cleared, the reset goes through.
+        store.fail_cleans.store(false, Ordering::Relaxed);
+        app.reset_app().await.unwrap();
+        assert_eq!(current!(app.pin_status()), PinStatus::NotSet);
 
         let _ = std::fs::remove_dir_all(dir);
     }
