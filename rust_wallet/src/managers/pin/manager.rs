@@ -132,97 +132,6 @@ where
         })
     }
 
-    /// Returns the device secret, generating and storing one on first use.
-    ///
-    /// Zeroized on drop, so it is wiped on every path out of the caller, early returns and
-    /// panics included. Callers keep it in a block that ends right after use.
-    ///
-    /// A stored value that is not exactly 32 bytes is reported as
-    /// [`PinError::CorruptedPinData`], never replaced: the stored PIN data is locked under
-    /// the original secret, and a fresh one would lock the user out for good.
-    async fn device_secret(&self) -> Result<Zeroizing<DeviceSecret>, WalletError> {
-        if let Some(stored) = self
-            .secure_storage
-            .read(KEY_NAME_DEVICE_SECRET.to_owned())
-            .await?
-        {
-            let stored = Zeroizing::new(stored);
-            let mut device_secret = Zeroizing::new(DeviceSecret::default());
-            if stored.len() != device_secret.len() {
-                log::error!(
-                    "Stored device secret is {} bytes, expected {}",
-                    stored.len(),
-                    device_secret.len()
-                );
-                return Err(PinError::CorruptedPinData.into());
-            }
-            device_secret.copy_from_slice(&stored);
-            return Ok(device_secret);
-        }
-        let device_secret = SecretContext::generate_device_secret();
-        // The copy handed to secure storage crosses the bridge to the host, which owns it from
-        // then on, so it cannot be zeroized here. Every copy Rust keeps is.
-        self.secure_storage
-            .write(
-                KEY_NAME_DEVICE_SECRET.to_owned(),
-                Some(device_secret.to_vec()),
-            )
-            .await?;
-        Ok(device_secret)
-    }
-
-    async fn remove_device_secret(&self) -> Result<(), SecureStorageError> {
-        self.secure_storage
-            .write(KEY_NAME_DEVICE_SECRET.to_owned(), None)
-            .await
-    }
-
-    /// Counts one failed attempt and reports how many are left, asking for a full app reset once
-    /// there are none.
-    async fn handle_pin_failed(&self) -> Result<u8, SecureStorageError> {
-        let stored = self
-            .secure_storage
-            .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
-            .await?;
-        let failed = match stored.as_deref() {
-            None => 0,
-            Some(&[count]) => count,
-            // The count is one byte. Any other length is fail-closed: read as exhausted, not as
-            // zero, so a damaged counter cannot hand out a fresh set of attempts.
-            Some(other) => {
-                log::error!(
-                    "Stored PIN failure count is {} bytes, expected 1; treating attempts as exhausted",
-                    other.len()
-                );
-                TOTAL_ATTEMPTS
-            }
-        };
-        // Saturating and capped: a stored count at the maximum of its type would otherwise wrap
-        // back to zero and hand out a fresh set of attempts.
-        let failed = failed.saturating_add(1).min(TOTAL_ATTEMPTS);
-        // Persisted before the reset is asked for, not after: if the reset fails or the app dies
-        // first, the count is already at the limit, so the next attempt asks again instead of
-        // letting the PIN be guessed three more times.
-        self.secure_storage
-            .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), Some(vec![failed]))
-            .await?;
-        let remaining = TOTAL_ATTEMPTS - failed;
-        if remaining == 0 {
-            log::warn!("PIN attempts exhausted, asking for a full app reset");
-            let _ = self.app_reset_required.clone().on_next(());
-        } else {
-            log::info!("PIN attempt failed, {} attempt(s) left", remaining);
-        }
-        Ok(remaining)
-    }
-
-    /// Clears the failure count. An absent count is zero, so there is no other way to reset it.
-    async fn remove_pin_failed_count(&self) -> Result<(), SecureStorageError> {
-        self.secure_storage
-            .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), None)
-            .await
-    }
-
     /// Emits once per PIN exhaustion; [`crate::app::WalletApp`] reacts by
     /// wiping all data.
     pub(crate) fn app_reset_required(&self) -> AppResetRequired {
@@ -246,12 +155,12 @@ where
             return Err(PinError::PinAlreadySet.into());
         }
         let secret_context = {
-            let device_secret = self.device_secret().await?;
+            let device_secret = device_secret(&self.secure_storage).await?;
             SecretContext::new(pin, &device_secret)
         };
         // A new PIN starts with every attempt. A count left behind by an earlier PIN, which
         // `delete_pin` could not remove, must not carry over to this one.
-        self.remove_pin_failed_count().await?;
+        remove_pin_failed_count(&self.secure_storage).await?;
 
         let mut model = pin::Model::default();
         model.secret_context_data = Some(secret_context.to_bytes());
@@ -279,10 +188,10 @@ where
         let _ = self.secret_context.clone().on_next(None);
         log::info!("PIN deleted");
 
-        if let Err(error) = self.remove_pin_failed_count().await {
+        if let Err(error) = remove_pin_failed_count(&self.secure_storage).await {
             log::warn!("PIN deleted, but its failure count was left behind: {error}");
         }
-        if let Err(error) = self.remove_device_secret().await {
+        if let Err(error) = remove_device_secret(&self.secure_storage).await {
             log::warn!("PIN deleted, but the device secret was left behind: {error}");
         }
         Ok(())
@@ -298,14 +207,15 @@ where
             return Err(PinError::PinNotSet.into());
         };
         let updated = {
-            let device_secret = self.device_secret().await?;
+            let device_secret = device_secret(&self.secure_storage).await?;
             secret_context.update_pin(old_pin, new_pin, &device_secret)
         };
         if !updated {
-            let remaining_attempts = self.handle_pin_failed().await?;
+            let remaining_attempts =
+                handle_pin_failed(&self.secure_storage, &self.app_reset_required).await?;
             return Ok(PinAttemptResult::Failed(remaining_attempts));
         }
-        self.remove_pin_failed_count().await?;
+        remove_pin_failed_count(&self.secure_storage).await?;
 
         let mut model = pin::Model::default();
         model.secret_context_data = Some(secret_context.to_bytes());
@@ -321,17 +231,116 @@ where
             return Err(PinError::PinNotSet.into());
         };
         let verified = {
-            let device_secret = self.device_secret().await?;
+            let device_secret = device_secret(&self.secure_storage).await?;
             secret_context.verify_pin(pin, &device_secret)
         };
         if verified {
-            self.remove_pin_failed_count().await?;
+            remove_pin_failed_count(&self.secure_storage).await?;
             Ok(PinAttemptResult::Success)
         } else {
-            let remaining_attempts = self.handle_pin_failed().await?;
+            let remaining_attempts =
+                handle_pin_failed(&self.secure_storage, &self.app_reset_required).await?;
             Ok(PinAttemptResult::Failed(remaining_attempts))
         }
     }
+}
+
+/// Returns the device secret, generating and storing one on first use.
+///
+/// Zeroized on drop, so it is wiped on every path out of the caller, early returns and
+/// panics included. Callers keep it in a block that ends right after use.
+///
+/// A stored value that is not exactly 32 bytes is reported as
+/// [`PinError::CorruptedPinData`], never replaced: the stored PIN data is locked under
+/// the original secret, and a fresh one would lock the user out for good.
+async fn device_secret(
+    secure_storage: &impl SecureStorage,
+) -> Result<Zeroizing<DeviceSecret>, WalletError> {
+    if let Some(stored) = secure_storage
+        .read(KEY_NAME_DEVICE_SECRET.to_owned())
+        .await?
+    {
+        let stored = Zeroizing::new(stored);
+        let mut device_secret = Zeroizing::new(DeviceSecret::default());
+        if stored.len() != device_secret.len() {
+            log::error!(
+                "Stored device secret is {} bytes, expected {}",
+                stored.len(),
+                device_secret.len()
+            );
+            return Err(PinError::CorruptedPinData.into());
+        }
+        device_secret.copy_from_slice(&stored);
+        return Ok(device_secret);
+    }
+    let device_secret = SecretContext::generate_device_secret();
+    // The copy handed to secure storage crosses the bridge to the host, which owns it from
+    // then on, so it cannot be zeroized here. Every copy Rust keeps is.
+    secure_storage
+        .write(
+            KEY_NAME_DEVICE_SECRET.to_owned(),
+            Some(device_secret.to_vec()),
+        )
+        .await?;
+    Ok(device_secret)
+}
+
+async fn remove_device_secret(
+    secure_storage: &impl SecureStorage,
+) -> Result<(), SecureStorageError> {
+    secure_storage
+        .write(KEY_NAME_DEVICE_SECRET.to_owned(), None)
+        .await
+}
+
+/// Counts one failed attempt and reports how many are left, asking for a full app reset once
+/// there are none.
+async fn handle_pin_failed(
+    secure_storage: &impl SecureStorage,
+    app_reset_required: &PublishSubject<'static, (), Infallible, Shared>,
+) -> Result<u8, SecureStorageError> {
+    let stored = secure_storage
+        .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
+        .await?;
+    let failed = match stored.as_deref() {
+        None => 0,
+        Some(&[count]) => count,
+        // The count is one byte. Any other length is fail-closed: read as exhausted, not as
+        // zero, so a damaged counter cannot hand out a fresh set of attempts.
+        Some(other) => {
+            log::error!(
+                "Stored PIN failure count is {} bytes, expected 1; treating attempts as exhausted",
+                other.len()
+            );
+            TOTAL_ATTEMPTS
+        }
+    };
+    // Saturating and capped: a stored count at the maximum of its type would otherwise wrap
+    // back to zero and hand out a fresh set of attempts.
+    let failed = failed.saturating_add(1).min(TOTAL_ATTEMPTS);
+    // Persisted before the reset is asked for, not after: if the reset fails or the app dies
+    // first, the count is already at the limit, so the next attempt asks again instead of
+    // letting the PIN be guessed three more times.
+    secure_storage
+        .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), Some(vec![failed]))
+        .await?;
+    let remaining = TOTAL_ATTEMPTS - failed;
+    if remaining == 0 {
+        log::warn!("PIN attempts exhausted, asking for a full app reset");
+        let _ = app_reset_required.clone().on_next(());
+    } else {
+        log::info!("PIN attempt failed, {} attempt(s) left", remaining);
+    }
+    Ok(remaining)
+}
+
+/// Clears the failure count. An absent count is zero, so there is no other way to reset it.
+async fn remove_pin_failed_count(
+    secure_storage: &impl SecureStorage,
+) -> Result<(), SecureStorageError> {
+    secure_storage
+        .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), None)
+        .await
 }
 
 /// The selector of [`HasPin`].
