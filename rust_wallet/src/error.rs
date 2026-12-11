@@ -11,7 +11,7 @@ pub enum WalletError {
     DBError(#[from] db::RepositoryError),
 
     #[error("Pin error: {0}")]
-    PinError(#[from] pin::manager::PinError),
+    PinStatusError(#[from] pin::manager::PinStatusError),
 
     #[error("Secure storage error: {0}")]
     SecureStorageError(#[from] secure_storage::SecureStorageError),

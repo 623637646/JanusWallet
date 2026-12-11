@@ -29,8 +29,9 @@ class SecureStorageManager {
 
     // Never wipe on error: an unreadable entry (OS upgrade, backup restore,
     // damaged Keystore) must surface as an error, not as a silently erased
-    // store. Erasing loses the device secret, which locks the PIN data for
-    // good. Read and write failures reach Rust through the closures below.
+    // store. Erasing loses the PIN record and with it the key to everything
+    // it protects, while a read error is only an error: Rust never resets on
+    // one. Read and write failures reach Rust through the closures below.
     aOptions: AndroidOptions(
       resetOnError: false,
       migrateOnAlgorithmChange: true,

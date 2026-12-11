@@ -2,24 +2,21 @@
 //!
 //! The only public entry point is [`secret_context::SecretContext`], which
 //! wraps an X25519 key pair whose private key is encrypted under a key derived
-//! from the user's PIN and a device-bound secret, all sealed under a key
-//! derived from the device secret alone.
+//! from the user's PIN.
 //!
 //! Layering (bottom → top):
 //! - `random` — the OS CSPRNG.
 //! - `pin_key` — Argon2id PIN → key derivation.
 //! - `symmetric` — AES-256-GCM.
 //! - `asymmetric` — X25519 ECDH + HKDF + AES-256-GCM (ECIES-style).
-//! - [`secret_context`] — the persisted, PIN-protected key container, sealed
-//!   under the device secret.
+//! - [`secret_context`] — the persisted, PIN-protected key container.
 //!
 //! ```
 //! use rust_secret::secret_context::SecretContext;
 //!
-//! let device_secret = &SecretContext::generate_device_secret();
-//! let ctx = SecretContext::new(b"123456", device_secret);
-//! let ciphertext = ctx.encrypt(device_secret, b"hello").unwrap();
-//! assert_eq!(ctx.decrypt(b"123456", device_secret, &ciphertext).unwrap().as_slice(), b"hello");
+//! let ctx = SecretContext::new(b"123456");
+//! let ciphertext = ctx.encrypt(b"hello").unwrap();
+//! assert_eq!(ctx.decrypt(b"123456", &ciphertext).unwrap().as_slice(), b"hello");
 //! ```
 
 #![forbid(unsafe_code)]

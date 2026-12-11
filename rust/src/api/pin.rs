@@ -2,7 +2,7 @@ use crate::api::context::Context;
 use crate::utils::bridge_helper::{bridge_state_stream, BridgeSubscription};
 use crate::utils::never::BridgeNever;
 use flutter_rust_bridge::{frb, DartFnFuture};
-pub use rust_wallet::managers::pin::manager::PinAttemptResult;
+pub use rust_wallet::managers::pin::manager::{PinAttemptResult, PinStatus};
 use zeroize::Zeroizing;
 
 /// Mirror of `rust_wallet`'s `PinAttemptResult` for Dart
@@ -14,17 +14,27 @@ pub enum _PinAttemptResult {
     Failed(u8),
 }
 
+/// Mirror of `rust_wallet`'s `PinStatus` for Dart.
+#[frb(mirror(PinStatus))]
+pub enum _PinStatus {
+    NotSet,
+    Enabled,
+    /// The stored PIN data cannot be read; only a full reset gets out of it.
+    Corrupted,
+}
+
 // PINs arrive as owned `Vec<u8>`, not `&[u8]`: the bridge decodes each argument into a buffer
 // of its own, and taking it by value is the only way to wrap that buffer in `Zeroizing` so it is
 // wiped once the call ends. The bridge's own transfer buffer is out of reach either way.
 impl Context {
-    /// Streams whether a PIN is set, replaying the latest value.
-    pub async fn has_pin_stream(
+    /// Streams the [`PinStatus`], replaying the latest value. On `PinStatus.corrupted` the UI
+    /// offers [`reset_app`](Context::reset_app).
+    pub async fn pin_status_stream(
         &self,
-        on_next: impl Fn(bool) -> DartFnFuture<()> + Send + 'static,
+        on_next: impl Fn(PinStatus) -> DartFnFuture<()> + Send + 'static,
         on_termination: impl FnOnce(Option<BridgeNever>) -> DartFnFuture<()> + Send + 'static,
     ) -> BridgeSubscription {
-        bridge_state_stream(self.wallet_app.has_pin(), on_next, on_termination)
+        bridge_state_stream(self.wallet_app.pin_status(), on_next, on_termination)
     }
 
     /// Sets the initial PIN. `pin` is the raw digit list (e.g. `[1,2,3,4,5,6]`).

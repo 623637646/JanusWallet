@@ -14,7 +14,7 @@ pub enum SecureStorageError {
     CleanFailed(String),
 }
 
-/// Key/value store for small secrets (device secret, PIN failure counter).
+/// Key/value store for small secrets (the PIN record, the PIN failure counter).
 ///
 /// Implemented by [`HostSecureStorage`] in production and by a mock in
 /// tests. Reads take `&self`; everything that changes stored data, writes and
@@ -119,7 +119,7 @@ impl SecureStorage for HostSecureStorage {
 #[cfg(test)]
 pub(crate) mod mock_secure_storage {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     /// Not `Clone`, like the real one: a test owns it and lends it to the code under test.
     #[derive(Debug, Default)]
@@ -127,6 +127,8 @@ pub(crate) mod mock_secure_storage {
         data: HashMap<String, Vec<u8>>,
         read_failure: bool,
         write_failure: bool,
+        /// Keys whose writes fail even while `write_failure` is off.
+        failing_keys: HashSet<String>,
     }
 
     impl MockSecureStorage {
@@ -136,15 +138,19 @@ pub(crate) mod mock_secure_storage {
 
         pub(crate) fn new_failing(read_failure: bool, write_failure: bool) -> Self {
             Self {
-                data: HashMap::new(),
                 read_failure,
                 write_failure,
+                ..Self::default()
             }
         }
 
-        /// Makes every later write fail, or succeed again.
-        pub(crate) fn fail_writes(&mut self, fail: bool) {
-            self.write_failure = fail;
+        /// Makes every later write to `key` fail, or succeed again.
+        pub(crate) fn fail_writes_to(&mut self, key: &str, fail: bool) {
+            if fail {
+                self.failing_keys.insert(key.to_owned());
+            } else {
+                self.failing_keys.remove(key);
+            }
         }
     }
 
@@ -154,7 +160,7 @@ pub(crate) mod mock_secure_storage {
             key: String,
             data: Option<Vec<u8>>,
         ) -> Result<(), SecureStorageError> {
-            if self.write_failure {
+            if self.write_failure || self.failing_keys.contains(&key) {
                 return Err(SecureStorageError::WriteFailed("write denied".to_owned()));
             }
             match data {

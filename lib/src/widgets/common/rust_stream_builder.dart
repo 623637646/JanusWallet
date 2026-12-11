@@ -25,11 +25,11 @@ typedef ValueWidgetBuilder<T> = Widget Function(BuildContext context, T data);
 /// widget, or re-created when [keys] change.
 ///
 /// ```dart
-/// RustStreamBuilder<bool, BridgeNever>(
+/// RustStreamBuilder<PinStatus, BridgeNever>(
 ///   subscriptionBuilder: (ctx, onNext, onTermination) =>
-///       ctx.hasPinStream(onNext: onNext, onTermination: onTermination),
-///   initialData: false,
-///   builder: (context, hasPin) => Text(hasPin ? 'Modify PIN' : 'Create PIN'),
+///       ctx.pinStatusStream(onNext: onNext, onTermination: onTermination),
+///   initialData: PinStatus.notSet,
+///   builder: (context, status) => Text('$status'),
 /// )
 /// ```
 class RustStreamBuilder<T, E extends Object> extends ConsumerStatefulWidget {

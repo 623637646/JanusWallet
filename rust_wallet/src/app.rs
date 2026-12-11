@@ -9,7 +9,7 @@ use crate::{
             entities::Language,
             manager::{LanguageObservable, LocalizationManager, TextLookup},
         },
-        pin::manager::{HasPin, PinAttemptResult, PinManager},
+        pin::manager::{PinAttemptResult, PinManager, PinStatusObservable},
     },
     storage::{
         db::{Database, Repository},
@@ -87,7 +87,7 @@ impl WalletApp {
         );
         let app_mode_manager = AppModeManager::new(&database).await?;
         let localization_manager = LocalizationManager::new(&database).await?;
-        let pin_manager = PinManager::new(&database).await?;
+        let pin_manager = PinManager::new(&secure_storage).await?;
 
         Ok(Self {
             database,
@@ -172,9 +172,11 @@ impl WalletApp {
 
 /// PIN.
 impl WalletApp {
-    /// Whether a PIN is set; replays the latest value.
-    pub fn has_pin(&self) -> HasPin {
-        self.pin_manager.has_pin()
+    /// The status of the PIN; replays the latest value. On
+    /// [`PinStatus::Corrupted`](crate::managers::pin::manager::PinStatus::Corrupted) the UI offers
+    /// [`reset_app`](Self::reset_app).
+    pub fn pin_status(&self) -> PinStatusObservable {
+        self.pin_manager.pin_status()
     }
 
     /// Sets the initial PIN. Fails if one exists.
@@ -193,16 +195,12 @@ impl WalletApp {
     /// # Ok(()) }
     /// ```
     pub async fn create_pin(&mut self, pin: &[u8]) -> Result<(), WalletError> {
-        self.pin_manager
-            .create(&mut self.database, &mut self.secure_storage, pin)
-            .await
+        self.pin_manager.create(&mut self.secure_storage, pin).await
     }
 
     /// Removes the PIN. Fails if none is set.
     pub async fn delete_pin(&mut self) -> Result<(), WalletError> {
-        self.pin_manager
-            .delete_pin(&mut self.database, &mut self.secure_storage)
-            .await
+        self.pin_manager.delete_pin(&mut self.secure_storage).await
     }
 
     /// Replaces the PIN. A wrong `old_pin` counts as a failed attempt; the last one resets the
@@ -214,12 +212,7 @@ impl WalletApp {
     ) -> Result<PinAttemptResult, WalletError> {
         let result = self
             .pin_manager
-            .update_pin(
-                &mut self.database,
-                &mut self.secure_storage,
-                old_pin,
-                new_pin,
-            )
+            .update_pin(&mut self.secure_storage, old_pin, new_pin)
             .await?;
         self.reset_if_attempts_exhausted(result).await
     }
@@ -238,7 +231,7 @@ impl WalletApp {
     /// one: nothing can run between the attempt and the reset.
     ///
     /// A failed reset is returned, not swallowed. The count is already persisted at the limit,
-    /// so the next attempt reports exhaustion and resets again.
+    /// so no PIN is checked again: every later attempt reports exhaustion and resets again.
     async fn reset_if_attempts_exhausted(
         &mut self,
         result: PinAttemptResult,
@@ -255,21 +248,19 @@ impl WalletApp {
 
 /// Reset.
 impl WalletApp {
-    /// Wipes the database and secure storage, and puts every manager back to its default.
+    /// Wipes secure storage and the database, and puts every manager back to its default.
     /// Irreversible.
     ///
-    /// The database goes first: it holds the PIN record, which the device secret in secure
-    /// storage unlocks. Wiping the secret first and then failing to wipe the database would leave
-    /// a PIN that can never be verified. The other way round, a failure to clean secure storage
-    /// only leaves a device secret and a failure count behind, which the next PIN replaces and
-    /// clears.
+    /// Secure storage goes first, in one call: it holds the PIN record, which locks the key to
+    /// everything the database keeps encrypted. Once it is gone, that data is unreadable even if
+    /// wiping the database then fails, and a later reset finishes the job.
     pub async fn reset_app(&mut self) -> Result<(), WalletError> {
-        log::warn!("Resetting the app: clearing the database and secure storage");
+        log::warn!("Resetting the app: clearing secure storage and the database");
+        self.secure_storage.clean().await?;
+        self.pin_manager.reset_to_default();
         self.database.reset().await?;
         self.app_mode_manager.reset_to_default();
         self.localization_manager.reset_to_default();
-        self.pin_manager.reset_to_default();
-        self.secure_storage.clean().await?;
         Ok(())
     }
 }
@@ -278,7 +269,8 @@ impl WalletApp {
 mod tests {
     use super::*;
     use crate::{
-        managers::pin::manager::TOTAL_ATTEMPTS, storage::secure_storage::SecureStorageError,
+        managers::pin::manager::{KEY_NAME_PIN_RECORD, PinStatus, TOTAL_ATTEMPTS},
+        storage::secure_storage::SecureStorageError,
     };
     use rx_rust::observable::ObservableExt;
     use std::sync::{Arc, Mutex};
@@ -354,14 +346,14 @@ mod tests {
                 app.verify_pin(WRONG_PIN).await,
                 Ok(PinAttemptResult::Failed(left)) if left == remaining
             ));
-            assert!(current!(app.has_pin()));
+            assert_eq!(current!(app.pin_status()), PinStatus::Enabled);
         }
         assert!(matches!(
             app.verify_pin(WRONG_PIN).await,
             Ok(PinAttemptResult::Failed(0))
         ));
 
-        assert!(!current!(app.has_pin()));
+        assert_eq!(current!(app.pin_status()), PinStatus::NotSet);
         assert_eq!(current!(app.app_mode()), AppMode::Init);
         assert_eq!(current!(app.language()), None);
         assert!(store.lock().unwrap().is_empty());
@@ -387,10 +379,37 @@ mod tests {
 
         app.reset_app().await.unwrap();
 
-        let restarted = PinManager::new(&app.database).await.unwrap();
-        assert!(!current!(restarted.has_pin()));
+        let restarted = PinManager::new(&app.secure_storage).await.unwrap();
+        assert_eq!(current!(restarted.pin_status()), PinStatus::NotSet);
         let restarted = AppModeManager::new(&app.database).await.unwrap();
         assert_eq!(current!(restarted.app_mode()), AppMode::Init);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A PIN record that cannot be read does not stop the app from starting: it reports the PIN
+    /// as corrupted, refuses it, and a reset brings the wallet back to a fresh start.
+    #[tokio::test]
+    async fn a_corrupted_pin_record_starts_the_app_and_a_reset_clears_it() {
+        let store = Store::default();
+        store
+            .lock()
+            .unwrap()
+            .insert(KEY_NAME_PIN_RECORD.to_owned(), b"not a record".to_vec());
+        let (mut app, dir) = app(&store).await;
+
+        assert_eq!(current!(app.pin_status()), PinStatus::Corrupted);
+        assert!(app.verify_pin(PIN).await.is_err());
+
+        app.reset_app().await.unwrap();
+
+        assert_eq!(current!(app.pin_status()), PinStatus::NotSet);
+        assert!(store.lock().unwrap().is_empty());
+        app.create_pin(PIN).await.unwrap();
+        assert!(matches!(
+            app.verify_pin(PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -1,33 +1,20 @@
 use crate::{
     error::WalletError,
-    managers::pin,
     published::{Published, PublishedObservable},
-    storage::{
-        db::Repository,
-        secure_storage::{SecureStorage, SecureStorageError},
-    },
+    storage::secure_storage::{SecureStorage, SecureStorageError},
 };
-use rust_secret::secret_context::{DeviceSecret, SecretContext, UnlockError};
+use rust_secret::secret_context::SecretContext;
 use rx_rust::{observable::ObservableExt, operators::transforming::map::Map};
 use thiserror::Error;
-use zeroize::Zeroizing;
 
-/// An operation the current PIN state does not allow, or stored PIN data that cannot be used.
+/// A PIN operation the current [`PinStatus`], which it carries, does not allow.
+///
+/// Creating needs [`PinStatus::NotSet`]; verifying, updating and deleting need
+/// [`PinStatus::Enabled`]. [`PinStatus::Corrupted`] allows none of them: only a full app reset
+/// gets out of it.
 #[derive(Error, Debug)]
-pub enum PinError {
-    /// Creating a PIN while one is set.
-    #[error("A PIN is already set")]
-    PinAlreadySet,
-
-    /// Deleting, updating or verifying the PIN while none is set.
-    #[error("No PIN is set")]
-    PinNotSet,
-
-    /// The stored secret context or device secret cannot be used. Which one is logged where it
-    /// is detected; callers handle both the same way.
-    #[error("Stored PIN data is corrupted")]
-    CorruptedPinData,
-}
+#[error("Not allowed while the PIN is {0:?}")]
+pub struct PinStatusError(pub PinStatus);
 
 /// Outcome of a PIN check.
 pub enum PinAttemptResult {
@@ -37,18 +24,39 @@ pub enum PinAttemptResult {
     Failed(u8),
 }
 
-/// What [`PinManager::has_pin`] returns: whether a PIN is set, derived from the secret context,
-/// which a consumer can follow but not change.
+/// Whether a PIN is set, as the UI sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinStatus {
+    /// No PIN record is stored.
+    NotSet,
+
+    /// A PIN is set and its record is intact.
+    Enabled,
+
+    /// A PIN record is stored but cannot be read. Nothing it protects can be recovered: the UI
+    /// is to offer a full app reset, after which the user restores the wallet from its recovery
+    /// phrase. Every PIN operation fails with [`PinStatusError`] until then.
+    Corrupted,
+}
+
+/// The PIN record in secure storage, as last loaded or written.
+#[derive(Debug, Clone)]
+pub enum PinRecord {
+    Missing,
+    Valid(SecretContext),
+    Corrupted,
+}
+
+/// What [`PinManager::pin_status`] returns: the [`PinStatus`] of the record, which a consumer
+/// can follow but not change.
 ///
 /// Named rather than boxed: its selector captures nothing, so it is a plain function pointer and
 /// the whole pipeline can be written out.
-pub type HasPin = Map<
-    Option<SecretContext>,
-    PublishedObservable<Option<SecretContext>>,
-    fn(Option<SecretContext>) -> bool,
->;
+pub type PinStatusObservable =
+    Map<PinRecord, PublishedObservable<PinRecord>, fn(PinRecord) -> PinStatus>;
 
-const KEY_NAME_DEVICE_SECRET: &str = "hardware_based_device_secret";
+/// The one secure-storage entry the PIN lives in: the serialized [`SecretContext`].
+pub(crate) const KEY_NAME_PIN_RECORD: &str = "pin_record";
 const KEY_NAME_NUMBER_OF_PIN_FAILED: &str = "number_of_pin_failed";
 
 /// How many failed PIN attempts in a row trigger a full app reset.
@@ -56,108 +64,112 @@ pub(crate) const TOTAL_ATTEMPTS: u8 = 3;
 
 /// Creates, verifies and rotates the user's PIN.
 ///
-/// The PIN never touches disk: it locks a [`SecretContext`] stored in the
-/// database, mixed with a random device secret held in secure storage, which also seals the
-/// context. Only a PIN the seal proves wrong counts as a failed attempt; a device secret that
-/// does not open the seal is reported as [`PinError::CorruptedPinData`] and never counted.
-/// After `TOTAL_ATTEMPTS` (3) consecutive failures the attempt reports `Failed(0)`, and
-/// [`crate::app::WalletApp`] resets the app.
+/// The PIN never touches disk: it locks a [`SecretContext`], and the whole PIN state is that one
+/// context, kept in a single secure-storage entry. Every change is one write of that entry, so
+/// there is no state in which part of the PIN is stored and part is not. Secure storage keeps
+/// it on this device only; it is never in the database or in a backup.
 ///
-/// Owned by `WalletApp`, which lends it the repository and secure storage on every call. Every
-/// method that changes PIN state takes `&mut self`, so two of them can never interleave: that is
-/// what keeps two concurrent calls from each generating a device secret of their own. Use it
-/// through `WalletApp`'s PIN methods, such as
-/// [`WalletApp::verify_pin`](crate::app::WalletApp::verify_pin).
+/// A record that is stored but cannot be read is [`PinStatus::Corrupted`]: whatever it
+/// protected is lost, so the answer is a full app reset and a restore from the recovery phrase,
+/// not a repair. A secure storage that cannot be *read* is not that: it may only be locked or
+/// busy, so the error is returned and nothing is reset.
+///
+/// After `TOTAL_ATTEMPTS` (3) consecutive failures the attempt reports `Failed(0)`, and
+/// [`crate::app::WalletApp`] resets the app. Once the count is used up, no PIN is checked again
+/// until a reset succeeds.
+///
+/// Owned by `WalletApp`, which lends it secure storage on every call. Every method that changes
+/// PIN state takes `&mut self`, so two of them can never interleave. Use it through `WalletApp`'s
+/// PIN methods, such as [`WalletApp::verify_pin`](crate::app::WalletApp::verify_pin).
 pub struct PinManager {
-    /// `None` until the user sets a PIN. Only [`Published::set`], on `&mut self`, changes it, and
-    /// [`has_pin`](Self::has_pin) is derived from it, so every change reaches its subscribers.
-    secret_context: Published<Option<SecretContext>>,
+    /// Only [`Published::set`], on `&mut self`, changes it, and [`pin_status`](Self::pin_status)
+    /// is derived from it, so every change reaches its subscribers.
+    record: Published<PinRecord>,
 }
 
 impl PinManager {
-    pub(crate) async fn new(repository: &impl Repository) -> Result<Self, WalletError> {
-        let model = repository.read_unique::<pin::Entity>().await?;
-        // Reported rather than asserted: stored data that cannot be read would otherwise panic on
-        // every start, with no way out of it, and silently treating it as "no PIN set" would drop
-        // the PIN protection altogether. Only the framing can be checked here: whether the seal
-        // opens is known once the device secret is read, at the first PIN operation.
-        let secret_context = match model.secret_context_data {
-            Some(value) => Some(SecretContext::from_bytes(&value).ok_or_else(|| {
-                log::error!("Stored PIN data could not be read");
-                PinError::CorruptedPinData
-            })?),
-            None => None,
+    /// Loads the PIN record. A read error is returned, not taken for a corrupted record: the
+    /// storage may only be unavailable for now, and a corrupted record leads to a reset.
+    pub(crate) async fn new(secure_storage: &impl SecureStorage) -> Result<Self, WalletError> {
+        let record = match secure_storage.read(KEY_NAME_PIN_RECORD.to_owned()).await? {
+            None => PinRecord::Missing,
+            Some(bytes) => match SecretContext::from_bytes(&bytes) {
+                Some(secret_context) => PinRecord::Valid(secret_context),
+                None => {
+                    log::error!("The stored PIN record cannot be read; a reset is required");
+                    PinRecord::Corrupted
+                }
+            },
         };
         Ok(Self {
-            secret_context: Published::new(secret_context),
+            record: Published::new(record),
         })
     }
 
-    /// Whether a PIN is set; replays the latest value.
-    pub(crate) fn has_pin(&self) -> HasPin {
-        self.secret_context
-            .observable()
-            .map(is_pin_set as fn(_) -> _)
+    /// The status of the PIN; replays the latest value.
+    pub(crate) fn pin_status(&self) -> PinStatusObservable {
+        self.record.observable().map(pin_status as fn(_) -> _)
     }
 
-    /// Back to "no PIN set" after the repository and secure storage have been wiped.
+    /// Back to "no PIN set" after secure storage has been wiped.
     pub(crate) fn reset_to_default(&mut self) {
-        self.secret_context.set(None);
+        self.record.set(PinRecord::Missing);
     }
 
-    /// Sets the initial PIN. Errors with [`PinError::PinAlreadySet`] if one exists.
+    /// The current status.
+    fn status(&self) -> PinStatus {
+        pin_status(self.record.value())
+    }
+
+    /// The context of the PIN that is set; a [`PinStatusError`] unless it is
+    /// [`PinStatus::Enabled`].
+    fn secret_context(&self) -> Result<SecretContext, PinStatusError> {
+        match self.record.value() {
+            PinRecord::Valid(secret_context) => Ok(secret_context),
+            record => Err(PinStatusError(pin_status(record))),
+        }
+    }
+
+    /// Sets the initial PIN. A [`PinStatusError`] unless the status is [`PinStatus::NotSet`].
     pub(crate) async fn create(
         &mut self,
-        repository: &mut impl Repository,
         secure_storage: &mut impl SecureStorage,
         pin: &[u8],
     ) -> Result<(), WalletError> {
-        if self.secret_context.value().is_some() {
-            return Err(PinError::PinAlreadySet.into());
+        let status = self.status();
+        if status != PinStatus::NotSet {
+            return Err(PinStatusError(status).into());
         }
-        let secret_context = {
-            let device_secret = new_device_secret(secure_storage).await?;
-            SecretContext::new(pin, &device_secret)
-        };
+        let secret_context = SecretContext::new(pin);
         // A new PIN starts with every attempt. A count left behind by an earlier PIN, which
-        // `delete_pin` could not remove, must not carry over to this one.
+        // `delete_pin` could not remove, must not carry over to this one. Cleared first, so a
+        // failure leaves no PIN rather than a PIN with attempts it never used.
         remove_pin_failed_count(secure_storage).await?;
-
-        let mut model = pin::Model::default();
-        model.secret_context_data = Some(secret_context.to_bytes());
-        repository.write_unique::<pin::Entity>(model).await?;
-        self.secret_context.set(Some(secret_context));
+        write_record(secure_storage, &secret_context).await?;
+        self.record.set(PinRecord::Valid(secret_context));
         log::info!("PIN created");
         Ok(())
     }
 
-    /// Removes the PIN, then the device secret and the failure counter.
+    /// Removes the PIN, then the failure counter.
     ///
-    /// The PIN record goes first: while it is stored, the device secret is what unlocks it, so
-    /// removing the secret first and then failing to write the record would lock the user out.
-    /// Once the record is gone, the secret and the counter are harmless leftovers: `create`
-    /// replaces the secret and clears the counter. So a failure to remove them is logged, not
-    /// returned, since the PIN the caller asked to delete is deleted.
+    /// Once the record is gone the PIN is deleted, and a count left behind is harmless: `create`
+    /// clears it. So a failure to remove the count is logged, not returned.
     pub(crate) async fn delete_pin(
         &mut self,
-        repository: &mut impl Repository,
         secure_storage: &mut impl SecureStorage,
     ) -> Result<(), WalletError> {
-        if self.secret_context.value().is_none() {
-            return Err(PinError::PinNotSet.into());
-        }
+        // Only checked: a corrupted record is the reset's to remove, not this one's.
+        let _ = self.secret_context()?;
 
-        let mut model = pin::Model::default();
-        model.secret_context_data = None;
-        repository.write_unique::<pin::Entity>(model).await?;
-        self.secret_context.set(None);
+        secure_storage
+            .write(KEY_NAME_PIN_RECORD.to_owned(), None)
+            .await?;
+        self.record.set(PinRecord::Missing);
         log::info!("PIN deleted");
 
         if let Err(error) = remove_pin_failed_count(secure_storage).await {
             log::warn!("PIN deleted, but its failure count was left behind: {error}");
-        }
-        if let Err(error) = remove_device_secret(secure_storage).await {
-            log::warn!("PIN deleted, but the device secret was left behind: {error}");
         }
         Ok(())
     }
@@ -165,29 +177,25 @@ impl PinManager {
     /// Replaces the PIN. A wrong `old_pin` counts as a failed attempt.
     pub(crate) async fn update_pin(
         &mut self,
-        repository: &mut impl Repository,
         secure_storage: &mut impl SecureStorage,
         old_pin: &[u8],
         new_pin: &[u8],
     ) -> Result<PinAttemptResult, WalletError> {
-        let Some(secret_context) = self.secret_context.value() else {
-            return Err(PinError::PinNotSet.into());
+        let secret_context = self.secret_context()?;
+        if attempts_exhausted(secure_storage).await? {
+            return Ok(PinAttemptResult::Failed(0));
+        }
+        // A new context: the stored one only changes once the new one is written.
+        let Some(secret_context) = secret_context.update_pin(old_pin, new_pin) else {
+            return Ok(PinAttemptResult::Failed(
+                handle_pin_failed(secure_storage).await?,
+            ));
         };
-        // A new context: the stored one only changes once the new one is persisted.
-        let updated = {
-            let device_secret = device_secret(secure_storage).await?;
-            secret_context.update_pin(old_pin, new_pin, &device_secret)
-        };
-        let secret_context = match updated {
-            Ok(secret_context) => secret_context,
-            Err(error) => return unlock_failed(secure_storage, error).await,
-        };
+        // The old PIN was right, so the count goes. Cleared before the write: if the write
+        // fails, the old PIN stays, with the attempts the user just earned back.
         remove_pin_failed_count(secure_storage).await?;
-
-        let mut model = pin::Model::default();
-        model.secret_context_data = Some(secret_context.to_bytes());
-        repository.write_unique::<pin::Entity>(model).await?;
-        self.secret_context.set(Some(secret_context));
+        write_record(secure_storage, &secret_context).await?;
+        self.record.set(PinRecord::Valid(secret_context));
         log::info!("PIN updated");
         Ok(PinAttemptResult::Success)
     }
@@ -201,120 +209,46 @@ impl PinManager {
         secure_storage: &mut impl SecureStorage,
         pin: &[u8],
     ) -> Result<PinAttemptResult, WalletError> {
-        let Some(secret_context) = self.secret_context.value() else {
-            return Err(PinError::PinNotSet.into());
-        };
-        let verified = {
-            let device_secret = device_secret(secure_storage).await?;
-            secret_context.verify_pin(pin, &device_secret)
-        };
-        match verified {
-            Ok(()) => {
-                remove_pin_failed_count(secure_storage).await?;
-                Ok(PinAttemptResult::Success)
-            }
-            Err(error) => unlock_failed(secure_storage, error).await,
+        let secret_context = self.secret_context()?;
+        if attempts_exhausted(secure_storage).await? {
+            return Ok(PinAttemptResult::Failed(0));
+        }
+        if secret_context.verify_pin(pin) {
+            remove_pin_failed_count(secure_storage).await?;
+            Ok(PinAttemptResult::Success)
+        } else {
+            Ok(PinAttemptResult::Failed(
+                handle_pin_failed(secure_storage).await?,
+            ))
         }
     }
 }
 
-/// The outcome of an attempt that did not unlock the context.
-///
-/// Only [`UnlockError::WrongPin`] is a failed attempt. [`UnlockError::Corrupted`] means the
-/// device secret does not open the seal (it is not the one the PIN was created with, or the
-/// stored context was altered), so no PIN could succeed: counting it would wear the attempts
-/// down to a full reset for a fault the user cannot fix by typing. It is reported instead, and
-/// the count is left alone.
-async fn unlock_failed(
+/// Stores `secret_context` as the PIN record, in one write.
+async fn write_record(
     secure_storage: &mut impl SecureStorage,
-    error: UnlockError,
-) -> Result<PinAttemptResult, WalletError> {
-    match error {
-        UnlockError::WrongPin => Ok(PinAttemptResult::Failed(
-            handle_pin_failed(secure_storage).await?,
-        )),
-        UnlockError::Corrupted => {
-            log::error!("The device secret does not open the stored PIN data");
-            Err(PinError::CorruptedPinData.into())
-        }
-    }
-}
-
-/// Reads the device secret of the PIN that is set.
-///
-/// Zeroized on drop, so it is wiped on every path out of the caller, early returns and
-/// panics included. Callers keep it in a block that ends right after use.
-///
-/// Never generates one: only [`new_device_secret`], called by `create`, does. A secret that is
-/// missing or not exactly 32 bytes is reported as [`PinError::CorruptedPinData`] and left as it
-/// is. The stored PIN data is locked under the original secret, so a fresh one could never
-/// unlock it: every attempt would count as a wrong PIN until the app reset itself. A secret goes
-/// missing, for one, when a backup restores the database to a new device but not the keychain
-/// item, which never leaves the device it was made on.
-async fn device_secret(
-    secure_storage: &mut impl SecureStorage,
-) -> Result<Zeroizing<DeviceSecret>, WalletError> {
-    let Some(stored) = secure_storage
-        .read(KEY_NAME_DEVICE_SECRET.to_owned())
-        .await?
-    else {
-        log::error!("A PIN is set, but its device secret is missing");
-        return Err(PinError::CorruptedPinData.into());
-    };
-    let stored = Zeroizing::new(stored);
-    let mut device_secret = Zeroizing::new(DeviceSecret::default());
-    if stored.len() != device_secret.len() {
-        log::error!(
-            "Stored device secret is {} bytes, expected {}",
-            stored.len(),
-            device_secret.len()
-        );
-        return Err(PinError::CorruptedPinData.into());
-    }
-    device_secret.copy_from_slice(&stored);
-    Ok(device_secret)
-}
-
-/// Generates a device secret for a new PIN and stores it, replacing any left behind by an
-/// earlier PIN that `delete_pin` or a reset could not remove. That one locks nothing any more,
-/// so a fresh secret per PIN costs nothing, and a copy of an old PIN record cannot be unlocked
-/// with the new one.
-async fn new_device_secret(
-    secure_storage: &mut impl SecureStorage,
-) -> Result<Zeroizing<DeviceSecret>, WalletError> {
-    let device_secret = SecretContext::generate_device_secret();
-    // The copy handed to secure storage crosses the bridge to the host, which owns it from
-    // then on, so it cannot be zeroized here. Every copy Rust keeps is.
-    secure_storage
-        .write(
-            KEY_NAME_DEVICE_SECRET.to_owned(),
-            Some(device_secret.to_vec()),
-        )
-        .await?;
-    Ok(device_secret)
-}
-
-async fn remove_device_secret(
-    secure_storage: &mut impl SecureStorage,
+    secret_context: &SecretContext,
 ) -> Result<(), SecureStorageError> {
     secure_storage
-        .write(KEY_NAME_DEVICE_SECRET.to_owned(), None)
+        .write(
+            KEY_NAME_PIN_RECORD.to_owned(),
+            Some(secret_context.to_bytes()),
+        )
         .await
 }
 
-/// Counts one failed attempt and reports how many are left; `0` means the caller is to reset the
-/// app.
-async fn handle_pin_failed(
-    secure_storage: &mut impl SecureStorage,
+/// How many attempts in a row have failed, read fail-closed: a count of any length but one byte
+/// is read as exhausted, never as zero, so a damaged counter cannot hand out a fresh set of
+/// attempts.
+async fn read_pin_failed_count(
+    secure_storage: &impl SecureStorage,
 ) -> Result<u8, SecureStorageError> {
     let stored = secure_storage
         .read(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned())
         .await?;
-    let failed = match stored.as_deref() {
+    Ok(match stored.as_deref() {
         None => 0,
         Some(&[count]) => count,
-        // The count is one byte. Any other length is fail-closed: read as exhausted, not as
-        // zero, so a damaged counter cannot hand out a fresh set of attempts.
         Some(other) => {
             log::error!(
                 "Stored PIN failure count is {} bytes, expected 1; treating attempts as exhausted",
@@ -322,13 +256,36 @@ async fn handle_pin_failed(
             );
             TOTAL_ATTEMPTS
         }
-    };
+    })
+}
+
+/// Whether the attempts are used up, so no PIN may be checked.
+///
+/// Checked before every attempt, not only counted after a wrong one: the count reaches the limit
+/// before the reset it triggers, and a reset can fail. Were the PIN still checked then, every
+/// further guess would trigger another failing reset and the guessing would never stop; and a
+/// right guess would clear the count.
+async fn attempts_exhausted(secure_storage: &impl SecureStorage) -> Result<bool, WalletError> {
+    let exhausted = read_pin_failed_count(secure_storage).await? >= TOTAL_ATTEMPTS;
+    if exhausted {
+        log::warn!("PIN attempts already exhausted; the PIN is not checked");
+    }
+    Ok(exhausted)
+}
+
+/// Counts one failed attempt and reports how many are left; `0` means the caller is to reset the
+/// app.
+async fn handle_pin_failed(
+    secure_storage: &mut impl SecureStorage,
+) -> Result<u8, SecureStorageError> {
     // Saturating and capped: a stored count at the maximum of its type would otherwise wrap
     // back to zero and hand out a fresh set of attempts.
-    let failed = failed.saturating_add(1).min(TOTAL_ATTEMPTS);
+    let failed = read_pin_failed_count(secure_storage)
+        .await?
+        .saturating_add(1)
+        .min(TOTAL_ATTEMPTS);
     // Persisted before the app is reset, not after: if the reset fails or the app dies first,
-    // the count is already at the limit, so the next attempt resets again instead of letting
-    // the PIN be guessed three more times.
+    // the count is already at the limit, so no PIN is checked again until a reset succeeds.
     secure_storage
         .write(KEY_NAME_NUMBER_OF_PIN_FAILED.to_owned(), Some(vec![failed]))
         .await?;
@@ -350,109 +307,51 @@ async fn remove_pin_failed_count(
         .await
 }
 
-/// The selector of [`HasPin`].
-fn is_pin_set(secret_context: Option<SecretContext>) -> bool {
-    secret_context.is_some()
+/// The selector of [`PinStatusObservable`].
+fn pin_status(record: PinRecord) -> PinStatus {
+    match record {
+        PinRecord::Missing => PinStatus::NotSet,
+        PinRecord::Valid(_) => PinStatus::Enabled,
+        PinRecord::Corrupted => PinStatus::Corrupted,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{
-        db::{Database, RepositoryError},
-        secure_storage::{SecureStorageError, mock_secure_storage::MockSecureStorage},
-    };
-    use sea_orm::{EntityTrait, IntoActiveModel, PrimaryKeyTrait};
+    use crate::storage::secure_storage::mock_secure_storage::MockSecureStorage;
     use std::sync::{Arc, Mutex};
 
     const PIN: &[u8] = b"123456";
     const NEW_PIN: &[u8] = b"654321";
     const WRONG_PIN: &[u8] = b"111111";
 
-    /// A [`Database`] whose writes can be made to fail mid-test.
-    struct FailingWrites {
-        inner: Database,
-        fail: bool,
-    }
-
-    impl FailingWrites {
-        fn new(inner: Database) -> Self {
-            Self { inner, fail: false }
-        }
-
-        fn fail_writes(&mut self, fail: bool) {
-            self.fail = fail;
-        }
-    }
-
-    impl Repository for FailingWrites {
-        async fn read_unique<T>(&self) -> Result<T::Model, RepositoryError>
-        where
-            T: EntityTrait,
-            T::Model: IntoActiveModel<T::ActiveModel> + Default,
-            T::ActiveModel: Send,
-            <T::PrimaryKey as PrimaryKeyTrait>::ValueType: From<u8>,
-        {
-            self.inner.read_unique::<T>().await
-        }
-
-        async fn write_unique<T>(&mut self, model: T::Model) -> Result<(), RepositoryError>
-        where
-            T: EntityTrait,
-            T::Model: IntoActiveModel<T::ActiveModel>,
-            T::ActiveModel: Send,
-        {
-            if self.fail {
-                Err(RepositoryError::IOError(std::io::Error::other(
-                    "write denied",
-                )))
-            } else {
-                self.inner.write_unique::<T>(model).await
-            }
-        }
-
-        async fn reset(&mut self) -> Result<(), RepositoryError> {
-            self.inner.reset().await
-        }
-    }
-
-    /// A [`PinManager`] together with the resources it borrows, the way `WalletApp` holds them.
-    struct Fixture<R = Database> {
-        repository: R,
+    /// A [`PinManager`] together with the secure storage it borrows, the way `WalletApp` holds
+    /// them.
+    struct Fixture {
         secure_storage: MockSecureStorage,
         manager: PinManager,
     }
 
     impl Fixture {
         async fn new() -> Self {
-            Self::with(
-                Database::new_memory_db().await.unwrap(),
-                MockSecureStorage::new(),
-            )
-            .await
+            Self::with(MockSecureStorage::new()).await
         }
-    }
 
-    impl<R: Repository> Fixture<R> {
-        async fn with(repository: R, secure_storage: MockSecureStorage) -> Self {
-            let manager = PinManager::new(&repository).await.unwrap();
+        async fn with(secure_storage: MockSecureStorage) -> Self {
+            let manager = PinManager::new(&secure_storage).await.unwrap();
             Self {
-                repository,
                 secure_storage,
                 manager,
             }
         }
 
         async fn create(&mut self, pin: &[u8]) -> Result<(), WalletError> {
-            self.manager
-                .create(&mut self.repository, &mut self.secure_storage, pin)
-                .await
+            self.manager.create(&mut self.secure_storage, pin).await
         }
 
         async fn delete_pin(&mut self) -> Result<(), WalletError> {
-            self.manager
-                .delete_pin(&mut self.repository, &mut self.secure_storage)
-                .await
+            self.manager.delete_pin(&mut self.secure_storage).await
         }
 
         async fn update_pin(
@@ -461,17 +360,16 @@ mod tests {
             new_pin: &[u8],
         ) -> Result<PinAttemptResult, WalletError> {
             self.manager
-                .update_pin(
-                    &mut self.repository,
-                    &mut self.secure_storage,
-                    old_pin,
-                    new_pin,
-                )
+                .update_pin(&mut self.secure_storage, old_pin, new_pin)
                 .await
         }
 
         async fn verify_pin(&mut self, pin: &[u8]) -> Result<PinAttemptResult, WalletError> {
             self.manager.verify_pin(&mut self.secure_storage, pin).await
+        }
+
+        fn status(&self) -> PinStatus {
+            self.manager.status()
         }
 
         async fn stored(&self, key: &str) -> Option<Vec<u8>> {
@@ -490,48 +388,60 @@ mod tests {
     async fn new_manager_starts_without_pin() {
         let mut f = Fixture::new().await;
 
-        assert!(f.manager.secret_context.value().is_none());
+        assert_eq!(f.status(), PinStatus::NotSet);
         assert!(matches!(
             f.verify_pin(PIN).await,
-            Err(WalletError::PinError(PinError::PinNotSet))
+            Err(WalletError::PinStatusError(PinStatusError(
+                PinStatus::NotSet
+            )))
         ));
     }
 
-    /// `has_pin` is derived from the secret context rather than kept beside it, so this covers
-    /// every way it changes: loaded at startup, a PIN created, a PIN deleted, and a full app
-    /// reset.
+    /// The status is derived from the record rather than kept beside it, so this covers every
+    /// way it changes: loaded at startup, a PIN created, a PIN deleted, and a full app reset.
     #[tokio::test]
-    async fn has_pin_follows_the_secret_context() {
+    async fn pin_status_follows_the_record() {
         let mut f = Fixture::new().await;
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in_observer = seen.clone();
-        let _subscription = f.manager.has_pin().subscribe_with_callback(
-            move |has_pin| seen_in_observer.lock().unwrap().push(has_pin),
+        let _subscription = f.manager.pin_status().subscribe_with_callback(
+            move |status| seen_in_observer.lock().unwrap().push(status),
             |_| {},
         );
 
         // Subscribing takes the current value.
-        assert_eq!(*seen.lock().unwrap(), [false]);
+        assert_eq!(*seen.lock().unwrap(), [PinStatus::NotSet]);
 
         f.create(PIN).await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), [false, true]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [PinStatus::NotSet, PinStatus::Enabled]
+        );
 
         f.delete_pin().await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), [false, true, false]);
-
         f.create(PIN).await.unwrap();
         f.manager.reset_to_default();
-        assert_eq!(*seen.lock().unwrap(), [false, true, false, true, false]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                PinStatus::NotSet,
+                PinStatus::Enabled,
+                PinStatus::NotSet,
+                PinStatus::Enabled,
+                PinStatus::NotSet
+            ]
+        );
     }
 
     #[tokio::test]
-    async fn create_pin_stores_secret_context_and_verifies_pin() {
+    async fn create_pin_stores_the_record_and_verifies_pin() {
         let mut f = Fixture::new().await;
 
         f.create(PIN).await.unwrap();
 
-        assert!(f.manager.secret_context.value().is_some());
+        assert_eq!(f.status(), PinStatus::Enabled);
+        assert!(f.stored(KEY_NAME_PIN_RECORD).await.is_some());
         assert!(matches!(
             f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
@@ -551,7 +461,9 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(WalletError::PinError(PinError::PinAlreadySet))
+            Err(WalletError::PinStatusError(PinStatusError(
+                PinStatus::Enabled
+            )))
         ));
         assert!(matches!(
             f.verify_pin(PIN).await,
@@ -564,65 +476,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_pin_clears_secret_context() {
+    async fn create_pin_fails_when_the_record_cannot_be_written() {
         let mut f = Fixture::new().await;
-        f.create(PIN).await.unwrap();
+        f.secure_storage.fail_writes_to(KEY_NAME_PIN_RECORD, true);
 
-        f.delete_pin().await.unwrap();
-
-        assert!(f.manager.secret_context.value().is_none());
         assert!(matches!(
-            f.verify_pin(PIN).await,
-            Err(WalletError::PinError(PinError::PinNotSet))
+            f.create(PIN).await,
+            Err(WalletError::SecureStorageError(
+                SecureStorageError::WriteFailed(_)
+            ))
         ));
+        assert_eq!(f.status(), PinStatus::NotSet);
     }
 
+    /// The leftover count is cleared before the record is written, so a failure to clear it
+    /// leaves no PIN, not a PIN that starts with attempts already used.
     #[tokio::test]
-    async fn delete_pin_removes_the_device_secret_and_the_failure_count() {
+    async fn create_pin_writes_nothing_when_a_leftover_count_cannot_be_cleared() {
         let mut f = Fixture::new().await;
-        f.create(PIN).await.unwrap();
-        f.verify_pin(WRONG_PIN).await.unwrap();
+        f.store(KEY_NAME_NUMBER_OF_PIN_FAILED, vec![2]).await;
+        f.secure_storage
+            .fail_writes_to(KEY_NAME_NUMBER_OF_PIN_FAILED, true);
 
-        f.delete_pin().await.unwrap();
+        assert!(f.create(PIN).await.is_err());
 
-        for key in [KEY_NAME_DEVICE_SECRET, KEY_NAME_NUMBER_OF_PIN_FAILED] {
-            assert_eq!(f.stored(key).await, None);
-        }
+        assert_eq!(f.status(), PinStatus::NotSet);
+        assert_eq!(f.stored(KEY_NAME_PIN_RECORD).await, None);
     }
 
-    /// The device secret is what unlocks the stored PIN, so it must outlive a failed attempt to
-    /// remove the PIN record: the PIN is still set afterwards and still verifies.
     #[tokio::test]
-    async fn delete_pin_keeps_the_device_secret_when_the_record_cannot_be_removed() {
-        let repository = FailingWrites::new(Database::new_memory_db().await.unwrap());
-        let mut f = Fixture::with(repository, MockSecureStorage::new()).await;
+    async fn create_pin_clears_a_leftover_failure_count() {
+        let mut f = Fixture::new().await;
+        f.store(KEY_NAME_NUMBER_OF_PIN_FAILED, vec![TOTAL_ATTEMPTS])
+            .await;
+
         f.create(PIN).await.unwrap();
 
-        f.repository.fail_writes(true);
-        assert!(matches!(f.delete_pin().await, Err(WalletError::DBError(_))));
-        f.repository.fail_writes(false);
-
-        assert!(f.manager.secret_context.value().is_some());
+        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
         assert!(matches!(
             f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Success)
         ));
     }
 
-    /// Once the record is gone the PIN is deleted, whatever happens to the leftovers: a new PIN
-    /// replaces the device secret and starts with every attempt.
     #[tokio::test]
-    async fn delete_pin_succeeds_when_the_leftovers_cannot_be_removed() {
+    async fn delete_pin_removes_the_record_and_the_failure_count() {
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
+        f.verify_pin(WRONG_PIN).await.unwrap();
+
+        f.delete_pin().await.unwrap();
+
+        assert_eq!(f.status(), PinStatus::NotSet);
+        for key in [KEY_NAME_PIN_RECORD, KEY_NAME_NUMBER_OF_PIN_FAILED] {
+            assert_eq!(f.stored(key).await, None);
+        }
+        assert!(matches!(
+            f.verify_pin(PIN).await,
+            Err(WalletError::PinStatusError(PinStatusError(
+                PinStatus::NotSet
+            )))
+        ));
+    }
+
+    /// A record that could not be removed is still the PIN: it is still set and still verifies.
+    #[tokio::test]
+    async fn delete_pin_keeps_the_pin_when_the_record_cannot_be_removed() {
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
+
+        f.secure_storage.fail_writes_to(KEY_NAME_PIN_RECORD, true);
+        assert!(matches!(
+            f.delete_pin().await,
+            Err(WalletError::SecureStorageError(_))
+        ));
+        f.secure_storage.fail_writes_to(KEY_NAME_PIN_RECORD, false);
+
+        assert_eq!(f.status(), PinStatus::Enabled);
+        assert!(matches!(
+            f.verify_pin(PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
+    }
+
+    /// Once the record is gone the PIN is deleted, whatever happens to the count: a new PIN
+    /// starts with every attempt.
+    #[tokio::test]
+    async fn delete_pin_succeeds_when_the_count_cannot_be_removed() {
         let mut f = Fixture::new().await;
         f.create(PIN).await.unwrap();
         for _ in 1..TOTAL_ATTEMPTS {
             f.verify_pin(WRONG_PIN).await.unwrap();
         }
 
-        f.secure_storage.fail_writes(true);
+        f.secure_storage
+            .fail_writes_to(KEY_NAME_NUMBER_OF_PIN_FAILED, true);
         f.delete_pin().await.unwrap();
-        f.secure_storage.fail_writes(false);
-        assert!(f.manager.secret_context.value().is_none());
+        f.secure_storage
+            .fail_writes_to(KEY_NAME_NUMBER_OF_PIN_FAILED, false);
+        assert_eq!(f.status(), PinStatus::NotSet);
 
         f.create(NEW_PIN).await.unwrap();
         assert!(matches!(
@@ -641,7 +593,9 @@ mod tests {
 
         assert!(matches!(
             f.delete_pin().await,
-            Err(WalletError::PinError(PinError::PinNotSet))
+            Err(WalletError::PinStatusError(PinStatusError(
+                PinStatus::NotSet
+            )))
         ));
     }
 
@@ -680,24 +634,22 @@ mod tests {
         ));
     }
 
+    /// The new record replaces the old one in a single write, so a failed write leaves the old
+    /// PIN in place, in storage and in memory alike.
     #[tokio::test]
-    async fn update_pin_fails_when_pin_does_not_exist() {
-        let mut f = Fixture::new().await;
-
-        assert!(matches!(
-            f.update_pin(PIN, NEW_PIN).await,
-            Err(WalletError::PinError(PinError::PinNotSet))
-        ));
-    }
-
-    #[tokio::test]
-    async fn pin_state_is_loaded_from_repository() {
+    async fn update_pin_keeps_the_old_pin_when_the_record_cannot_be_written() {
         let mut f = Fixture::new().await;
         f.create(PIN).await.unwrap();
 
-        let mut reloaded = PinManager::new(&f.repository).await.unwrap();
+        f.secure_storage.fail_writes_to(KEY_NAME_PIN_RECORD, true);
+        assert!(f.update_pin(PIN, NEW_PIN).await.is_err());
+        f.secure_storage.fail_writes_to(KEY_NAME_PIN_RECORD, false);
 
-        assert!(reloaded.secret_context.value().is_some());
+        assert!(matches!(
+            f.verify_pin(PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
+        let mut reloaded = PinManager::new(&f.secure_storage).await.unwrap();
         assert!(matches!(
             reloaded.verify_pin(&mut f.secure_storage, PIN).await,
             Ok(PinAttemptResult::Success)
@@ -705,20 +657,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_pin_fails_when_device_secret_cannot_be_persisted() {
-        let mut f = Fixture::with(
-            Database::new_memory_db().await.unwrap(),
-            MockSecureStorage::new_failing(false, true),
-        )
-        .await;
+    async fn update_pin_fails_when_pin_does_not_exist() {
+        let mut f = Fixture::new().await;
 
         assert!(matches!(
-            f.create(PIN).await,
+            f.update_pin(PIN, NEW_PIN).await,
+            Err(WalletError::PinStatusError(PinStatusError(
+                PinStatus::NotSet
+            )))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_record_is_loaded_from_secure_storage() {
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
+
+        let mut reloaded = PinManager::new(&f.secure_storage).await.unwrap();
+
+        assert_eq!(reloaded.status(), PinStatus::Enabled);
+        assert!(matches!(
+            reloaded.verify_pin(&mut f.secure_storage, PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
+    }
+
+    /// A storage that cannot be read may only be locked or busy: that is an error to report, not
+    /// a corrupted record, which would lead to a reset.
+    #[tokio::test]
+    async fn a_read_failure_on_load_is_an_error_not_a_corrupted_record() {
+        let secure_storage = MockSecureStorage::new_failing(true, false);
+
+        assert!(matches!(
+            PinManager::new(&secure_storage).await,
             Err(WalletError::SecureStorageError(
-                SecureStorageError::WriteFailed(_)
+                SecureStorageError::ReadFailed(_)
             ))
         ));
-        assert!(f.manager.secret_context.value().is_none());
+    }
+
+    /// A record that is stored but does not parse is corrupted: every PIN operation refuses it,
+    /// nothing is counted, and the record is left for the reset to remove.
+    #[tokio::test]
+    async fn a_corrupted_record_is_reported_and_left_alone() {
+        let mut secure_storage = MockSecureStorage::new();
+        secure_storage
+            .write(
+                KEY_NAME_PIN_RECORD.to_owned(),
+                Some(b"not a record".to_vec()),
+            )
+            .await
+            .unwrap();
+        let mut f = Fixture::with(secure_storage).await;
+
+        assert_eq!(f.status(), PinStatus::Corrupted);
+        for result in [f.verify_pin(PIN).await, f.update_pin(PIN, NEW_PIN).await] {
+            assert!(matches!(
+                result,
+                Err(WalletError::PinStatusError(PinStatusError(
+                    PinStatus::Corrupted
+                )))
+            ));
+        }
+        assert!(matches!(
+            f.create(PIN).await,
+            Err(WalletError::PinStatusError(PinStatusError(
+                PinStatus::Corrupted
+            )))
+        ));
+        assert!(matches!(
+            f.delete_pin().await,
+            Err(WalletError::PinStatusError(PinStatusError(
+                PinStatus::Corrupted
+            )))
+        ));
+        assert_eq!(
+            f.stored(KEY_NAME_PIN_RECORD).await,
+            Some(b"not a record".to_vec())
+        );
+        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
+
+        // The reset is the way out.
+        f.manager.reset_to_default();
+        assert_eq!(f.status(), PinStatus::NotSet);
     }
 
     #[tokio::test]
@@ -735,7 +756,7 @@ mod tests {
     }
 
     /// The count is persisted before the app is reset, so a reset that never happens — it
-    /// failed, or the app died first — does not hand out three fresh attempts on the next start.
+    /// failed, or the app died first — does not hand out fresh attempts on the next start.
     #[tokio::test]
     async fn the_exhausted_count_is_persisted_before_the_app_is_reset() {
         let mut f = Fixture::new().await;
@@ -749,13 +770,34 @@ mod tests {
             f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await,
             Some(vec![TOTAL_ATTEMPTS])
         );
+    }
 
-        // Nothing was reset here, so a further attempt reports exhaustion again instead of
-        // granting more.
+    /// Once the attempts are used up, no PIN is checked until a reset succeeds: not a wrong one,
+    /// which would keep the guessing going, and not the right one either, which would clear the
+    /// count and undo the limit.
+    #[tokio::test]
+    async fn no_pin_is_checked_once_the_attempts_are_used_up() {
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
+        for _ in 0..TOTAL_ATTEMPTS {
+            f.verify_pin(WRONG_PIN).await.unwrap();
+        }
+        let record = f.stored(KEY_NAME_PIN_RECORD).await;
+
         assert!(matches!(
-            f.verify_pin(WRONG_PIN).await,
+            f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Failed(0))
         ));
+        assert!(matches!(
+            f.update_pin(PIN, NEW_PIN).await,
+            Ok(PinAttemptResult::Failed(0))
+        ));
+
+        assert_eq!(
+            f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await,
+            Some(vec![TOTAL_ATTEMPTS])
+        );
+        assert_eq!(f.stored(KEY_NAME_PIN_RECORD).await, record);
     }
 
     /// A stored count at the maximum of its type must not wrap back to zero and restore the
@@ -768,13 +810,9 @@ mod tests {
         f.store(KEY_NAME_NUMBER_OF_PIN_FAILED, vec![u8::MAX]).await;
 
         assert!(matches!(
-            f.verify_pin(WRONG_PIN).await,
+            f.verify_pin(PIN).await,
             Ok(PinAttemptResult::Failed(0))
         ));
-        assert_eq!(
-            f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await,
-            Some(vec![TOTAL_ATTEMPTS])
-        );
     }
 
     /// A count of any length but one byte is read as exhausted, never as zero: an empty value
@@ -789,108 +827,10 @@ mod tests {
             f.store(KEY_NAME_NUMBER_OF_PIN_FAILED, stored).await;
 
             assert!(matches!(
-                f.verify_pin(WRONG_PIN).await,
+                f.verify_pin(PIN).await,
                 Ok(PinAttemptResult::Failed(0))
             ));
         }
-    }
-
-    /// A stored device secret of the wrong length is reported and kept, not replaced: the PIN
-    /// data is locked under it, so a fresh secret would lock the user out for good.
-    #[tokio::test]
-    async fn a_device_secret_of_the_wrong_length_is_reported() {
-        let mut f = Fixture::new().await;
-        f.create(PIN).await.unwrap();
-
-        f.store(KEY_NAME_DEVICE_SECRET, vec![0x11; 31]).await;
-
-        assert!(matches!(
-            f.verify_pin(PIN).await,
-            Err(WalletError::PinError(PinError::CorruptedPinData))
-        ));
-        assert_eq!(f.stored(KEY_NAME_DEVICE_SECRET).await, Some(vec![0x11; 31]));
-    }
-
-    /// A device secret gone missing while a PIN is set, as after a backup restored the database
-    /// but not the keychain, is reported, never generated afresh: a new secret could not unlock
-    /// the stored PIN, so even the right PIN would count as wrong until the app reset itself.
-    #[tokio::test]
-    async fn a_missing_device_secret_is_reported_not_generated() {
-        let mut f = Fixture::new().await;
-        f.create(PIN).await.unwrap();
-
-        f.secure_storage
-            .write(KEY_NAME_DEVICE_SECRET.to_owned(), None)
-            .await
-            .unwrap();
-
-        assert!(matches!(
-            f.verify_pin(PIN).await,
-            Err(WalletError::PinError(PinError::CorruptedPinData))
-        ));
-        assert!(matches!(
-            f.update_pin(PIN, NEW_PIN).await,
-            Err(WalletError::PinError(PinError::CorruptedPinData))
-        ));
-        assert_eq!(f.stored(KEY_NAME_DEVICE_SECRET).await, None);
-        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
-    }
-
-    /// A device secret that is there but does not open the stored PIN data, as when it went out
-    /// of step with the database, is reported and never counted: no PIN could succeed, so
-    /// counting would wear the attempts down to a full reset however often the user got it right.
-    #[tokio::test]
-    async fn a_device_secret_that_does_not_open_the_pin_data_is_reported_not_counted() {
-        let mut f = Fixture::new().await;
-        f.create(PIN).await.unwrap();
-
-        f.store(KEY_NAME_DEVICE_SECRET, vec![0x11; 32]).await;
-
-        for _ in 0..=TOTAL_ATTEMPTS {
-            assert!(matches!(
-                f.verify_pin(PIN).await,
-                Err(WalletError::PinError(PinError::CorruptedPinData))
-            ));
-            assert!(matches!(
-                f.update_pin(PIN, NEW_PIN).await,
-                Err(WalletError::PinError(PinError::CorruptedPinData))
-            ));
-        }
-        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
-        assert!(f.manager.secret_context.value().is_some());
-    }
-
-    /// Every PIN gets a device secret of its own, so a secret left behind by an earlier PIN is
-    /// replaced rather than reused.
-    #[tokio::test]
-    async fn create_pin_replaces_a_leftover_device_secret() {
-        let mut f = Fixture::new().await;
-        f.store(KEY_NAME_DEVICE_SECRET, vec![0x11; 32]).await;
-
-        f.create(PIN).await.unwrap();
-
-        let stored = f.stored(KEY_NAME_DEVICE_SECRET).await.unwrap();
-        assert_eq!(stored.len(), 32);
-        assert_ne!(stored, vec![0x11; 32]);
-        assert!(matches!(
-            f.verify_pin(PIN).await,
-            Ok(PinAttemptResult::Success)
-        ));
-    }
-
-    /// Stored PIN data that cannot be read is reported, not asserted: a panic would happen on
-    /// every start, and treating it as "no PIN set" would drop the protection.
-    #[tokio::test]
-    async fn corrupted_stored_pin_data_is_reported() {
-        let mut db = Database::new_memory_db().await.unwrap();
-        let mut model = pin::Model::default();
-        model.secret_context_data = Some(b"not a secret context".to_vec());
-        db.write_unique::<pin::Entity>(model).await.unwrap();
-
-        assert!(matches!(
-            PinManager::new(&db).await,
-            Err(WalletError::PinError(PinError::CorruptedPinData))
-        ));
     }
 
     #[tokio::test]

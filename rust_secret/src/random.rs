@@ -5,8 +5,8 @@ use zeroize::Zeroizing;
 /// Every random byte in the crate comes from here (or, for X25519 keys, from
 /// the same OS source through `x25519-dalek`), so there is a single RNG to
 /// reason about. The bytes are written straight into the `Zeroizing` buffer, so
-/// secrets such as the device secret never sit in an unwiped copy; public
-/// values (AES-GCM nonces, Argon2 salts) are copied out with `*`.
+/// a secret drawn from here never sits in an unwiped copy; public values
+/// (AES-GCM nonces, Argon2 salts) are copied out with `*`.
 ///
 /// Panics only if the OS cannot supply randomness, in which case no key or
 /// nonce could be generated safely anyway.

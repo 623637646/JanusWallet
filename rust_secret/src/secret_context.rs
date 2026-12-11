@@ -2,138 +2,76 @@ use crate::{
     asymmetric::{self, X25519Key},
     pin_key::{Salt, derive_pin_key},
     random::random_bytes,
-    symmetric::{self, AesKey},
+    symmetric,
 };
-use hkdf::Hkdf;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
-
-/// HKDF `info` the seal key is derived with, so it can never collide with a key the device secret
-/// yields for another purpose (it is also Argon2's secret input). Changing it locks out every
-/// stored context, so a new scheme gets a new version, not an edit.
-const SEAL_KEY_LABEL: &[u8] = b"janus-wallet/secret-context-seal-hkdf-sha256-aes256gcm/v1";
-
-/// Label the private key's AES-GCM associated data starts with; see [`private_key_aad`].
-/// Changing it locks out every stored context, so a new scheme gets a new version, not an edit.
-const PRIVATE_KEY_AAD_LABEL: &[u8] = b"janus-wallet/x25519-private-key-aes256gcm/v1";
-
-/// Device secret from [`SecretContext::generate_device_secret`].
-///
-/// Fixed-length by type: HKDF and Argon2 both take it as a key, and a caller cannot hand them a
-/// value of any other length.
-pub type DeviceSecret = [u8; 32];
-
-/// Why a [`SecretContext`] could not be unlocked.
-///
-/// Only [`WrongPin`](Self::WrongPin) says anything about the PIN, so it is the only outcome a
-/// caller may count as a failed PIN attempt. Counting [`Corrupted`](Self::Corrupted) as well
-/// would punish the user for a device secret that went missing or out of step, which no PIN can
-/// fix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnlockError {
-    /// The device secret opened the seal, so the context is intact and is this device's, but the
-    /// PIN does not unlock the private key.
-    WrongPin,
-
-    /// The seal does not open: the device secret is not the one the context was sealed with, or
-    /// the stored bytes were altered. The PIN was never tried.
-    Corrupted,
-}
 
 /// Why [`SecretContext::decrypt`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecryptError {
-    /// The context could not be unlocked; see [`UnlockError`].
-    Unlock(UnlockError),
+    /// The PIN does not unlock the private key.
+    WrongPin,
 
     /// The context unlocked, but the ciphertext is malformed, was altered, or was not made for
     /// this context.
     InvalidCiphertext,
 }
 
-impl From<UnlockError> for DecryptError {
-    fn from(error: UnlockError) -> Self {
-        Self::Unlock(error)
-    }
-}
-
-/// A PIN-protected X25519 key pair, sealed under the device secret, that can be persisted as
-/// bytes.
+/// A PIN-protected X25519 key pair that can be persisted as bytes.
 ///
-/// It has two layers, and each fails in a way of its own:
-///
-/// - **The seal.** The whole context is encrypted with AES-256-GCM under a key derived from the
-///   device secret alone. It opens only under the secret it was sealed with, and only if no
-///   stored byte changed. So it authenticates every field at once, and it tells a wrong or
-///   altered device secret ([`UnlockError::Corrupted`]) apart from a wrong PIN
-///   ([`UnlockError::WrongPin`]) before the PIN is tried at all. Without the device secret, the
-///   stored bytes reveal nothing, not even the public key.
-/// - **The private key**, inside the seal, encrypted under
-///   `Argon2id(pin, secret = device_secret)`.
-///
-/// A context never changes: [`update_pin`](Self::update_pin) returns a new one, so the caller
-/// replaces the stored context only once the new one exists.
+/// The public key is stored in the clear, so data can be encrypted without the PIN; the private
+/// key is encrypted under `Argon2id(pin)`. Nothing here is bound to the device: the caller keeps
+/// the stored bytes where only this device can read them (secure storage), since a 6-digit PIN
+/// alone cannot stop an offline guess.
 ///
 /// ```
-/// use rust_secret::secret_context::{SecretContext, UnlockError};
+/// use rust_secret::secret_context::SecretContext;
 ///
-/// // Generated once per PIN, then kept in secure storage.
-/// let device_secret = &SecretContext::generate_device_secret();
-/// let ctx = SecretContext::new(b"123456", device_secret);
+/// let ctx = SecretContext::new(b"123456");
 ///
 /// // Persist and restore.
 /// let ctx = SecretContext::from_bytes(&ctx.to_bytes()).unwrap();
-/// assert_eq!(ctx.verify_pin(b"123456", device_secret), Ok(()));
-/// assert_eq!(ctx.verify_pin(b"000000", device_secret), Err(UnlockError::WrongPin));
-///
-/// // Another device secret is not a wrong PIN.
-/// let other_secret = &SecretContext::generate_device_secret();
-/// assert_eq!(ctx.verify_pin(b"123456", other_secret), Err(UnlockError::Corrupted));
+/// assert!(ctx.verify_pin(b"123456"));
+/// assert!(!ctx.verify_pin(b"000000"));
 ///
 /// // Change the PIN; ciphertexts stay valid.
-/// let secret = ctx.encrypt(device_secret, b"seed phrase").unwrap();
-/// let ctx = ctx.update_pin(b"123456", b"654321", device_secret).unwrap();
-/// assert_eq!(ctx.decrypt(b"654321", device_secret, &secret).unwrap().as_slice(), b"seed phrase");
+/// let secret = ctx.encrypt(b"seed phrase").unwrap();
+/// let ctx = ctx.update_pin(b"123456", b"654321").unwrap();
+/// assert_eq!(ctx.decrypt(b"654321", &secret).unwrap().as_slice(), b"seed phrase");
 /// ```
 ///
-/// `#[must_use]` on the type, not only on the functions that return one: a context that comes
-/// out of [`update_pin`](Self::update_pin) through `?` counts as used for a function-level
-/// `#[must_use]`, so `ctx.update_pin(..)?;` would otherwise drop the new context without a
-/// warning.
+/// A context never changes: [`update_pin`](Self::update_pin) returns a new one, so the caller
+/// replaces the stored context only once the new one exists. `#[must_use]` sits on the type, not
+/// only on the functions that return one: a context that comes out of `update_pin` through `?`
+/// counts as used for a function-level `#[must_use]`, and would be dropped without a warning.
+///
+/// The field order is part of the stored format; see [`StoredContext`].
 #[must_use]
-#[derive(Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SecretContext {
-    /// Kept as stored, version and all: what a version means (the seal key, the layout inside
-    /// the seal) can only be read once the seal is open, so [`open`](Self::open) is where the
-    /// version is told apart.
-    stored: StoredContext,
-}
-
-/// What the seal holds. The field order is part of the stored format; see [`StoredContext`].
-#[derive(Serialize, Deserialize)]
-struct OpenedContext {
     salt: Salt,
     public_key: X25519Key,
     encrypted_private_key: symmetric::EncryptedData,
 }
 
-/// What [`SecretContext::to_bytes`] stores: the sealed [`OpenedContext`], encoded and encrypted
-/// under [`seal_key`].
+/// What [`SecretContext::to_bytes`] stores.
 ///
 /// postcard writes the variant index as a varint, then each field in declaration order,
-/// recursively, with no names; a `Vec` is a varint length and its items. So this enum, the
-/// field order of every type inside it, and that of [`OpenedContext`] inside the seal *are* the
-/// stored format: add a new variant for a new format, and never reorder, retype or remove a
-/// field or variant once it has shipped.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-enum StoredContext {
-    V1(symmetric::EncryptedData),
+/// recursively, with no names; a `Vec` is a varint length and its items. So this enum and the
+/// field order of every type inside it *are* the stored format: add a new variant for a new
+/// format, and never reorder, retype or remove a field or variant once it has shipped.
+///
+/// `C` lets [`SecretContext::to_bytes`] encode a borrowed `&SecretContext`, which serde writes
+/// exactly as the owned value; decoding always yields the default, an owned `SecretContext`.
+#[derive(Serialize, Deserialize)]
+enum StoredContext<C = SecretContext> {
+    V1(C),
 }
 
-/// What [`SecretContext::encrypt`] returns. Only this device can decrypt it (it takes the PIN and
-/// the device secret), so callers store it locally; the same rules as [`StoredContext`] apply.
+/// What [`SecretContext::encrypt`] returns. Only the holder of the PIN can decrypt it, so callers
+/// store it locally; the same rules as [`StoredContext`] apply.
 #[derive(Serialize, Deserialize)]
 enum StoredCiphertext {
     V1(asymmetric::EncryptedData),
@@ -155,41 +93,37 @@ fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     (encode(&value) == bytes).then_some(value)
 }
 
-/// The AES-256 key of the seal: HKDF-SHA256 over `device_secret`, with [`SEAL_KEY_LABEL`] as
-/// `info`, zeroized on drop.
-///
-/// No AES-GCM associated data goes with it: the label already binds the key to this scheme and
-/// version, as it does in [`asymmetric`].
-fn seal_key(device_secret: &DeviceSecret) -> Zeroizing<AesKey> {
-    let mut key = Zeroizing::new(AesKey::default());
-    Hkdf::<Sha256>::new(None, device_secret)
-        .expand(SEAL_KEY_LABEL, key.as_mut())
-        .expect("32-byte HKDF output length is valid");
-    key
-}
-
-/// AES-GCM associated data for the encrypted private key: [`PRIVATE_KEY_AAD_LABEL`] `||`
-/// `public_key`. It ties the wrapped private key to the public key beside it, so a private key
-/// that does not match `public_key` can never be unlocked, even if the two were ever put
-/// together wrongly inside a seal.
-fn private_key_aad(public_key: &X25519Key) -> Vec<u8> {
-    [PRIVATE_KEY_AAD_LABEL, public_key.as_slice()].concat()
-}
-
-impl OpenedContext {
-    /// Locks `private_key` under `pin` + `device_secret` with a fresh salt, beside the public key
-    /// it belongs to.
+impl SecretContext {
+    /// Generates a new key pair and locks its private key with `pin`.
     ///
     /// # Panics
     ///
     /// If the OS cannot supply randomness.
-    fn lock(private_key: &StaticSecret, pin: &[u8], device_secret: &DeviceSecret) -> Self {
+    pub fn new(pin: &[u8]) -> Self {
+        Self::lock(&StaticSecret::random(), pin)
+    }
+
+    /// Locks `private_key` under `pin` with a fresh salt, beside the public key it belongs to.
+    ///
+    /// The public key is the AES-GCM associated data, which ties the wrapped private key to it:
+    /// a public key that does not match, or a wrapped key grafted in from another context, fails
+    /// to unlock. Without the tie, the PIN would still verify while [`encrypt`](Self::encrypt),
+    /// which takes no PIN, sealed data to a key nobody holds.
+    ///
+    /// No label goes with it: the key is derived from a salt of this context's own and encrypts
+    /// nothing else, so there is nothing to keep it apart from, and the format version is
+    /// [`StoredContext`]'s.
+    ///
+    /// # Panics
+    ///
+    /// If the OS cannot supply randomness.
+    fn lock(private_key: &StaticSecret, pin: &[u8]) -> Self {
         let salt: Salt = *random_bytes();
         let public_key = PublicKey::from(private_key).to_bytes();
         let encrypted_private_key = symmetric::encrypt(
-            &derive_pin_key(pin, device_secret, &salt),
+            &derive_pin_key(pin, &salt),
             private_key.as_bytes(),
-            &private_key_aad(&public_key),
+            &public_key,
         );
         Self {
             salt,
@@ -198,134 +132,63 @@ impl OpenedContext {
         }
     }
 
-    /// Seals this context under `device_secret`.
-    ///
-    /// # Panics
-    ///
-    /// If the OS cannot supply randomness.
-    fn seal(&self, device_secret: &DeviceSecret) -> SecretContext {
-        SecretContext {
-            stored: StoredContext::V1(symmetric::encrypt(
-                &seal_key(device_secret),
-                &encode(self),
-                b"",
-            )),
-        }
-    }
-
-    /// Decrypts the private key with `pin`. `StaticSecret` zeroizes itself on drop.
-    ///
-    /// The seal has already vouched for every byte here, so a key that does not come out is
-    /// down to the PIN.
-    fn unlock_private_key(
-        &self,
-        pin: &[u8],
-        device_secret: &DeviceSecret,
-    ) -> Result<StaticSecret, UnlockError> {
+    /// Decrypts the private key with `pin`; `None` if the PIN is wrong. `StaticSecret` zeroizes
+    /// itself on drop.
+    fn unlock_private_key(&self, pin: &[u8]) -> Option<StaticSecret> {
         let unwrapped = symmetric::decrypt(
-            &derive_pin_key(pin, device_secret, &self.salt),
+            &derive_pin_key(pin, &self.salt),
             &self.encrypted_private_key,
-            &private_key_aad(&self.public_key),
-        )
-        .ok_or(UnlockError::WrongPin)?;
-        // Only a context this code sealed gets here, and it always wraps exactly a key.
+            &self.public_key,
+        )?;
         // x25519-dalek takes the key by value, so it passes through one unwiped temporary.
-        let private_key =
-            X25519Key::try_from(unwrapped.as_slice()).map_err(|_| UnlockError::Corrupted)?;
-        Ok(StaticSecret::from(private_key))
+        let private_key = X25519Key::try_from(unwrapped.as_slice()).ok()?;
+        Some(StaticSecret::from(private_key))
     }
-}
 
-impl SecretContext {
-    /// Generates a fresh 32-byte device secret from the OS CSPRNG, zeroized on
-    /// drop. The caller keeps it in secure storage and passes it to every other
-    /// method; it is generated here so all key material comes from one place.
+    /// Re-locks the private key under `new_pin` with a fresh salt. The key pair stays, so
+    /// ciphertexts made for this context stay valid. `None` if `old_pin` is wrong.
     ///
     /// # Panics
     ///
     /// If the OS cannot supply randomness.
+    pub fn update_pin(&self, old_pin: &[u8], new_pin: &[u8]) -> Option<Self> {
+        let private_key = self.unlock_private_key(old_pin)?;
+        Some(Self::lock(&private_key, new_pin))
+    }
+
+    /// `true` if `pin` unlocks the private key.
     #[must_use]
-    pub fn generate_device_secret() -> Zeroizing<DeviceSecret> {
-        random_bytes()
+    pub fn verify_pin(&self, pin: &[u8]) -> bool {
+        self.unlock_private_key(pin).is_some()
     }
 
-    /// Generates a new key pair, locks it with `pin` + `device_secret` and seals it under
-    /// `device_secret`.
-    ///
-    /// # Panics
-    ///
-    /// If the OS cannot supply randomness.
-    pub fn new(pin: &[u8], device_secret: &DeviceSecret) -> Self {
-        OpenedContext::lock(&StaticSecret::random(), pin, device_secret).seal(device_secret)
-    }
-
-    /// Opens the seal. [`UnlockError::Corrupted`] if `device_secret` is not the one this context
-    /// was sealed with, or the stored bytes were altered.
-    fn open(&self, device_secret: &DeviceSecret) -> Result<OpenedContext, UnlockError> {
-        match &self.stored {
-            StoredContext::V1(sealed) => {
-                let plaintext = symmetric::decrypt(&seal_key(device_secret), sealed, b"")
-                    .ok_or(UnlockError::Corrupted)?;
-                decode(&plaintext).ok_or(UnlockError::Corrupted)
-            }
-        }
-    }
-
-    /// Re-locks the private key under `new_pin` with a fresh salt, and seals the result anew.
-    /// The key pair stays, so ciphertexts made for this context stay valid.
-    ///
-    /// # Panics
-    ///
-    /// If the OS cannot supply randomness.
-    pub fn update_pin(
-        &self,
-        old_pin: &[u8],
-        new_pin: &[u8],
-        device_secret: &DeviceSecret,
-    ) -> Result<Self, UnlockError> {
-        let private_key = self
-            .open(device_secret)?
-            .unlock_private_key(old_pin, device_secret)?;
-        Ok(OpenedContext::lock(&private_key, new_pin, device_secret).seal(device_secret))
-    }
-
-    /// `Ok` if `pin` + `device_secret` unlock the private key.
-    pub fn verify_pin(&self, pin: &[u8], device_secret: &DeviceSecret) -> Result<(), UnlockError> {
-        self.open(device_secret)?
-            .unlock_private_key(pin, device_secret)
-            .map(drop)
-    }
-
-    /// Serializes for persistence. Contains no plaintext secrets, and nothing readable without
-    /// the device secret.
+    /// Serializes for persistence. Contains no plaintext secret, but a PIN guess can be checked
+    /// against it offline, so it belongs in secure storage.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        encode(&self.stored)
+        encode(&StoredContext::V1(self))
     }
 
     /// Inverse of [`to_bytes`](Self::to_bytes); `None` if the bytes are not the canonical
     /// encoding of a known format version.
-    ///
-    /// Only the framing is checked here: whether the seal opens can only be told with the device
-    /// secret, so a context that loads may still turn out [`UnlockError::Corrupted`].
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        decode(bytes).map(|stored| Self { stored })
+        match decode(bytes)? {
+            StoredContext::V1(ctx) => Some(ctx),
+        }
     }
 
-    /// Encrypts `plaintext` to this context's public key. No PIN needed, but the device secret
-    /// is, to open the seal the public key is kept in.
+    /// Encrypts `plaintext` to this context's public key. No PIN needed.
     ///
-    /// `None` if the seal does not open, as with [`UnlockError::Corrupted`]: nothing is encrypted
-    /// then.
+    /// `None` if the stored public key is a low-order point, which no context this code made
+    /// has: only altered stored bytes could hold one. Nothing is encrypted then.
     ///
     /// # Panics
     ///
     /// If the OS cannot supply randomness.
     #[must_use]
-    pub fn encrypt(&self, device_secret: &DeviceSecret, plaintext: &[u8]) -> Option<Vec<u8>> {
-        let opened = self.open(device_secret).ok()?;
-        let encrypted_data = asymmetric::encrypt(&opened.public_key, plaintext)?;
+    pub fn encrypt(&self, plaintext: &[u8]) -> Option<Vec<u8>> {
+        let encrypted_data = asymmetric::encrypt(&self.public_key, plaintext)?;
         Some(encode(&StoredCiphertext::V1(encrypted_data)))
     }
 
@@ -336,12 +199,9 @@ impl SecretContext {
     pub fn decrypt(
         &self,
         pin: &[u8],
-        device_secret: &DeviceSecret,
         ciphertext: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
-        let private_key = self
-            .open(device_secret)?
-            .unlock_private_key(pin, device_secret)?;
+        let private_key = self.unlock_private_key(pin).ok_or(DecryptError::WrongPin)?;
         let StoredCiphertext::V1(encrypted_data) =
             decode(ciphertext).ok_or(DecryptError::InvalidCiphertext)?;
         asymmetric::decrypt(&private_key, &encrypted_data).ok_or(DecryptError::InvalidCiphertext)
@@ -355,54 +215,32 @@ mod tests {
     const PIN: &[u8] = b"123456";
     const NEW_PIN: &[u8] = b"654321";
     const WRONG_PIN: &[u8] = b"111111";
-    const DEVICE_SECRET: DeviceSecret = [0x11; 32];
-    const OTHER_DEVICE_SECRET: DeviceSecret = [0x22; 32];
 
     #[test]
     fn test_secret_context_new() {
-        // Two contexts from the same inputs share nothing: salt, key pair and seal are all random.
-        let ctx1 = SecretContext::new(PIN, &DEVICE_SECRET);
-        let ctx2 = SecretContext::new(PIN, &DEVICE_SECRET);
-        assert_ne!(ctx1.to_bytes(), ctx2.to_bytes());
+        // Two contexts from the same PIN share nothing: salt and key pair are both random.
+        let ctx1 = SecretContext::new(PIN);
+        let ctx2 = SecretContext::new(PIN);
 
-        let opened1 = ctx1.open(&DEVICE_SECRET).unwrap();
-        let opened2 = ctx2.open(&DEVICE_SECRET).unwrap();
-        assert_ne!(opened1.salt, opened2.salt);
-        assert_ne!(opened1.public_key, opened2.public_key);
-        assert_ne!(opened1.encrypted_private_key, opened2.encrypted_private_key);
+        assert_ne!(ctx1.salt, ctx2.salt);
+        assert_ne!(ctx1.public_key, ctx2.public_key);
+        assert_ne!(ctx1.encrypted_private_key, ctx2.encrypted_private_key);
     }
 
     #[test]
     fn test_secret_context_serialization() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
-        let public_key = ctx.open(&DEVICE_SECRET).unwrap().public_key;
+        let ctx = SecretContext::new(PIN);
 
         let restored = SecretContext::from_bytes(&ctx.to_bytes()).unwrap();
 
         assert_eq!(restored.to_bytes(), ctx.to_bytes());
+        assert_eq!(restored.public_key, ctx.public_key);
+        assert!(restored.verify_pin(PIN));
+        let ciphertext = restored.encrypt(b"seed phrase").unwrap();
         assert_eq!(
-            restored.open(&DEVICE_SECRET).unwrap().public_key,
-            public_key
-        );
-        assert_eq!(restored.verify_pin(PIN, &DEVICE_SECRET), Ok(()));
-        let ciphertext = restored.encrypt(&DEVICE_SECRET, b"seed phrase").unwrap();
-        assert_eq!(
-            restored
-                .decrypt(PIN, &DEVICE_SECRET, &ciphertext)
-                .unwrap()
-                .as_slice(),
+            restored.decrypt(PIN, &ciphertext).unwrap().as_slice(),
             b"seed phrase"
         );
-    }
-
-    /// The stored bytes give nothing away without the device secret, not even the public key.
-    #[test]
-    fn test_secret_context_stored_bytes_hide_the_public_key() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
-        let public_key = ctx.open(&DEVICE_SECRET).unwrap().public_key;
-
-        let stored = ctx.to_bytes();
-        assert!(!stored.windows(public_key.len()).any(|w| w == public_key));
     }
 
     #[test]
@@ -412,8 +250,8 @@ mod tests {
 
     #[test]
     fn test_secret_context_parses_bytes_at_any_offset() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
-        let ciphertext = ctx.encrypt(&DEVICE_SECRET, b"seed phrase").unwrap();
+        let ctx = SecretContext::new(PIN);
+        let ciphertext = ctx.encrypt(b"seed phrase").unwrap();
 
         // A slice out of a larger buffer may start anywhere.
         for offset in 0..16 {
@@ -425,7 +263,7 @@ mod tests {
             let mut buffer = vec![0u8; offset];
             buffer.extend_from_slice(&ciphertext);
             let decrypted = restored
-                .decrypt(PIN, &DEVICE_SECRET, &buffer[offset..])
+                .decrypt(PIN, &buffer[offset..])
                 .unwrap_or_else(|_| panic!("ciphertext at offset {offset} did not decrypt"));
             assert_eq!(decrypted.as_slice(), b"seed phrase");
         }
@@ -436,22 +274,21 @@ mod tests {
     /// `StoredCiphertext` version instead of editing V1.
     const GOLDEN_CONTEXT: &str = concat!(
         "00",                                                               // V1
-        "45c5fe1a2f7f1c443aaeb99b",                                         // seal nonce
-        "7d", // seal ciphertext length (125)
-        "f5d1c0aea691452e45c266bd7b68e70af46e9b8b1105ce5747016d5938145fb5", // seal ciphertext
-        "dd4d13cfcfda533a08f90901311d51a22042069bd99a35799e1033cb2ec6d181",
-        "78877b31482bb843427ed473344684beada822b96c663675c556e00ceb549084",
-        "2e5228f85209b2b7ddda10252fb944005bb38e713459fcf705f2f27fb5",
+        "ce60a4f6a4246943beb7d3e1c770cd1d",                                 // salt
+        "852f93f4e7702435eac3752097aee7f89111648bd07139926f3b550d6a922f1a", // public key
+        "cb70cea0901e564927015aac",                                         // private key nonce
+        "30", // private key ciphertext length (48)
+        "91d5f9826079cd256e5e64aed99cea115fe071d21bae1d560c0875ee6c827b74", // private key ciphertext
+        "a360066b078b87cde014032c43c6099e",
     );
     const GOLDEN_CIPHERTEXT: &str = concat!(
         "00",                                                               // V1
-        "c789868cb5259d924ab4202feb1a86bb974cda0c4891f274dfda46771d0ced52", // ephemeral public key
-        "5b43ba53bbeca3201b52f438",                                         // nonce
+        "701b2946bca6f414d99fcf736c7bf015f839330e4a73f3f3982a4a191e622d60", // ephemeral public key
+        "b3ca3eb016e499c0ec692eb1",                                         // nonce
         "1b",                                                     // ciphertext length (27)
-        "aa33956abfff9749c198270f8f259d88110130bcd8b31549dc27a6", // ciphertext
+        "39de98c70df30caa5ab599de0e17883743eaba32837e7ac7219061", // ciphertext
     );
     const GOLDEN_PIN: &[u8] = b"123456";
-    const GOLDEN_DEVICE_SECRET: &DeviceSecret = b"golden-device-secret-32-bytes!!!";
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -465,11 +302,11 @@ mod tests {
         let context = hex(GOLDEN_CONTEXT);
         let ctx = SecretContext::from_bytes(&context).expect("golden context did not load");
         assert_eq!(ctx.to_bytes(), context);
-        assert_eq!(ctx.verify_pin(GOLDEN_PIN, GOLDEN_DEVICE_SECRET), Ok(()));
+        assert!(ctx.verify_pin(GOLDEN_PIN));
 
         let ciphertext = hex(GOLDEN_CIPHERTEXT);
         let decrypted = ctx
-            .decrypt(GOLDEN_PIN, GOLDEN_DEVICE_SECRET, &ciphertext)
+            .decrypt(GOLDEN_PIN, &ciphertext)
             .expect("golden ciphertext did not decrypt");
         assert_eq!(decrypted.as_slice(), b"seed phrase");
     }
@@ -487,8 +324,7 @@ mod tests {
         let mut trailing = ciphertext.clone();
         trailing.push(0);
         assert_eq!(
-            ctx.decrypt(GOLDEN_PIN, GOLDEN_DEVICE_SECRET, &trailing)
-                .unwrap_err(),
+            ctx.decrypt(GOLDEN_PIN, &trailing).unwrap_err(),
             DecryptError::InvalidCiphertext
         );
 
@@ -497,8 +333,7 @@ mod tests {
         assert!(SecretContext::from_bytes(&overlong).is_none());
         let overlong = [&[0x80, 0x00], &ciphertext[1..]].concat();
         assert_eq!(
-            ctx.decrypt(GOLDEN_PIN, GOLDEN_DEVICE_SECRET, &overlong)
-                .unwrap_err(),
+            ctx.decrypt(GOLDEN_PIN, &overlong).unwrap_err(),
             DecryptError::InvalidCiphertext
         );
 
@@ -510,60 +345,46 @@ mod tests {
 
     #[test]
     fn test_secret_context_encrypt_decrypt() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
+        let ctx = SecretContext::new(PIN);
         let plaintext = b"Hello, janus wallet!";
 
-        let ciphertext = ctx.encrypt(&DEVICE_SECRET, plaintext).unwrap();
+        let ciphertext = ctx.encrypt(plaintext).unwrap();
 
-        let decrypted = ctx.decrypt(PIN, &DEVICE_SECRET, &ciphertext).unwrap();
+        let decrypted = ctx.decrypt(PIN, &ciphertext).unwrap();
         assert_eq!(decrypted.as_slice(), plaintext);
     }
 
     #[test]
     fn test_secret_context_decrypt_wrong_pin() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
-        let ciphertext = ctx.encrypt(&DEVICE_SECRET, b"Hello, World!").unwrap();
+        let ctx = SecretContext::new(PIN);
+        let ciphertext = ctx.encrypt(b"Hello, World!").unwrap();
 
         assert_eq!(
-            ctx.decrypt(WRONG_PIN, &DEVICE_SECRET, &ciphertext)
-                .unwrap_err(),
-            DecryptError::Unlock(UnlockError::WrongPin)
-        );
-    }
-
-    #[test]
-    fn test_secret_context_decrypt_wrong_device_secret() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
-        let ciphertext = ctx.encrypt(&DEVICE_SECRET, b"Hello, World!").unwrap();
-
-        assert_eq!(
-            ctx.decrypt(PIN, &OTHER_DEVICE_SECRET, &ciphertext)
-                .unwrap_err(),
-            DecryptError::Unlock(UnlockError::Corrupted)
+            ctx.decrypt(WRONG_PIN, &ciphertext).unwrap_err(),
+            DecryptError::WrongPin
         );
     }
 
     #[test]
     fn test_secret_context_decrypt_corrupted_ciphertext() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
-        let mut ciphertext = ctx.encrypt(&DEVICE_SECRET, b"Hello, World!").unwrap();
+        let ctx = SecretContext::new(PIN);
+        let mut ciphertext = ctx.encrypt(b"Hello, World!").unwrap();
 
         let last = ciphertext.len() - 1;
         ciphertext[last] ^= 0xff;
 
         assert_eq!(
-            ctx.decrypt(PIN, &DEVICE_SECRET, &ciphertext).unwrap_err(),
+            ctx.decrypt(PIN, &ciphertext).unwrap_err(),
             DecryptError::InvalidCiphertext
         );
     }
 
     #[test]
     fn test_secret_context_decrypt_invalid_format() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
+        let ctx = SecretContext::new(PIN);
 
         assert_eq!(
-            ctx.decrypt(PIN, &DEVICE_SECRET, b"not_a_valid_encrypted_data")
-                .unwrap_err(),
+            ctx.decrypt(PIN, b"not_a_valid_encrypted_data").unwrap_err(),
             DecryptError::InvalidCiphertext
         );
     }
@@ -572,194 +393,104 @@ mod tests {
     /// is no good either: a caller counting wrong PINs cannot be fed a free guess.
     #[test]
     fn test_secret_context_decrypt_reports_a_wrong_pin_before_the_ciphertext() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
+        let ctx = SecretContext::new(PIN);
 
         assert_eq!(
-            ctx.decrypt(WRONG_PIN, &DEVICE_SECRET, b"not_a_valid_encrypted_data")
+            ctx.decrypt(WRONG_PIN, b"not_a_valid_encrypted_data")
                 .unwrap_err(),
-            DecryptError::Unlock(UnlockError::WrongPin)
+            DecryptError::WrongPin
         );
     }
 
     #[test]
     fn test_secret_context_update_pin() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
-        let ciphertext = ctx
-            .encrypt(&DEVICE_SECRET, b"Hello, janus wallet!")
-            .unwrap();
-        let old = ctx.open(&DEVICE_SECRET).unwrap();
+        let ctx = SecretContext::new(PIN);
+        let ciphertext = ctx.encrypt(b"Hello, janus wallet!").unwrap();
 
-        let updated = ctx.update_pin(PIN, NEW_PIN, &DEVICE_SECRET).unwrap();
-        let new = updated.open(&DEVICE_SECRET).unwrap();
+        let updated = ctx.update_pin(PIN, NEW_PIN).unwrap();
 
         // A fresh salt, the same key pair.
-        assert_ne!(old.salt, new.salt);
-        assert_eq!(old.public_key, new.public_key);
+        assert_ne!(ctx.salt, updated.salt);
+        assert_eq!(ctx.public_key, updated.public_key);
 
         assert_eq!(
-            updated
-                .decrypt(PIN, &DEVICE_SECRET, &ciphertext)
-                .unwrap_err(),
-            DecryptError::Unlock(UnlockError::WrongPin)
+            updated.decrypt(PIN, &ciphertext).unwrap_err(),
+            DecryptError::WrongPin
         );
         assert_eq!(
-            updated
-                .decrypt(NEW_PIN, &DEVICE_SECRET, &ciphertext)
-                .unwrap()
-                .as_slice(),
+            updated.decrypt(NEW_PIN, &ciphertext).unwrap().as_slice(),
             b"Hello, janus wallet!"
         );
 
         // The context it was made from is left as it was.
-        assert_eq!(ctx.verify_pin(PIN, &DEVICE_SECRET), Ok(()));
+        assert!(ctx.verify_pin(PIN));
     }
 
     #[test]
     fn test_secret_context_update_pin_wrong_old_pin() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
+        let ctx = SecretContext::new(PIN);
 
-        assert_eq!(
-            ctx.update_pin(WRONG_PIN, NEW_PIN, &DEVICE_SECRET)
-                .unwrap_err(),
-            UnlockError::WrongPin
-        );
-    }
-
-    #[test]
-    fn test_secret_context_update_pin_wrong_device_secret() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
-
-        assert_eq!(
-            ctx.update_pin(PIN, NEW_PIN, &OTHER_DEVICE_SECRET)
-                .unwrap_err(),
-            UnlockError::Corrupted
-        );
+        assert!(ctx.update_pin(WRONG_PIN, NEW_PIN).is_none());
     }
 
     #[test]
     fn test_secret_context_verify_pin() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
+        let ctx = SecretContext::new(PIN);
 
-        assert_eq!(ctx.verify_pin(PIN, &DEVICE_SECRET), Ok(()));
-        assert_eq!(
-            ctx.verify_pin(WRONG_PIN, &DEVICE_SECRET),
-            Err(UnlockError::WrongPin)
-        );
-        // Another device secret is not a wrong PIN, whatever the PIN.
-        assert_eq!(
-            ctx.verify_pin(PIN, &OTHER_DEVICE_SECRET),
-            Err(UnlockError::Corrupted)
-        );
-        assert_eq!(
-            ctx.verify_pin(WRONG_PIN, &OTHER_DEVICE_SECRET),
-            Err(UnlockError::Corrupted)
-        );
+        assert!(ctx.verify_pin(PIN));
+        assert!(!ctx.verify_pin(WRONG_PIN));
     }
 
     #[test]
     fn test_secret_context_verify_pin_after_update() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
+        let ctx = SecretContext::new(PIN).update_pin(PIN, NEW_PIN).unwrap();
 
-        let ctx = ctx.update_pin(PIN, NEW_PIN, &DEVICE_SECRET).unwrap();
-
-        assert_eq!(
-            ctx.verify_pin(PIN, &DEVICE_SECRET),
-            Err(UnlockError::WrongPin)
-        );
-        assert_eq!(ctx.verify_pin(NEW_PIN, &DEVICE_SECRET), Ok(()));
+        assert!(!ctx.verify_pin(PIN));
+        assert!(ctx.verify_pin(NEW_PIN));
     }
 
-    /// Any altered byte of the seal, nonce or ciphertext, is caught before the PIN is tried:
-    /// reported as corrupted, never as a wrong PIN.
-    #[test]
-    fn test_secret_context_rejects_a_tampered_seal() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
-        let stored = ctx.to_bytes();
-
-        // Every byte after the version.
-        for index in 1..stored.len() {
-            let mut tampered = stored.clone();
-            tampered[index] ^= 1;
-            // A flip in the length prefix may leave bytes that no longer parse at all.
-            let Some(tampered) = SecretContext::from_bytes(&tampered) else {
-                continue;
-            };
-            assert_eq!(
-                tampered.verify_pin(PIN, &DEVICE_SECRET),
-                Err(UnlockError::Corrupted),
-                "byte {index}"
-            );
-            assert!(tampered.encrypt(&DEVICE_SECRET, b"seed phrase").is_none());
-        }
-    }
-
-    /// A context sealed under another device secret does not open under this one, even with the
-    /// right PIN.
-    #[test]
-    fn test_secret_context_rejects_a_context_from_another_device_secret() {
-        let other = SecretContext::new(PIN, &OTHER_DEVICE_SECRET);
-
-        assert_eq!(
-            other.verify_pin(PIN, &DEVICE_SECRET),
-            Err(UnlockError::Corrupted)
-        );
-        assert!(other.encrypt(&DEVICE_SECRET, b"seed phrase").is_none());
-    }
-
-    #[test]
-    fn test_generate_device_secret_is_random_and_usable() {
-        let device_secret1 = SecretContext::generate_device_secret();
-        let device_secret2 = SecretContext::generate_device_secret();
-        assert_ne!(device_secret1, device_secret2);
-
-        let ctx = SecretContext::new(PIN, &device_secret1);
-        let ciphertext = ctx.encrypt(&device_secret1, b"seed phrase").unwrap();
-        assert_eq!(
-            ctx.decrypt(PIN, &device_secret1, &ciphertext)
-                .unwrap()
-                .as_slice(),
-            b"seed phrase"
-        );
-    }
-
-    /// A wrapped key from another context, even one under the same PIN and device secret, does
-    /// not unlock alongside this context's public key.
+    /// A wrapped key from another context, even one under the same PIN, does not unlock
+    /// alongside this context's public key.
     #[test]
     fn test_secret_context_rejects_grafted_private_key() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
-        let other = SecretContext::new(PIN, &DEVICE_SECRET);
-
-        let mut grafted = ctx.open(&DEVICE_SECRET).unwrap();
-        let donor = other.open(&DEVICE_SECRET).unwrap();
+        let mut grafted = SecretContext::new(PIN);
+        let donor = SecretContext::new(PIN);
         grafted.salt = donor.salt;
         grafted.encrypted_private_key = donor.encrypted_private_key;
-        let grafted = grafted.seal(&DEVICE_SECRET);
 
-        assert!(grafted.verify_pin(PIN, &DEVICE_SECRET).is_err());
-        let ciphertext = grafted.encrypt(&DEVICE_SECRET, b"seed phrase").unwrap();
-        assert!(grafted.decrypt(PIN, &DEVICE_SECRET, &ciphertext).is_err());
+        assert!(!grafted.verify_pin(PIN));
+        let ciphertext = grafted.encrypt(b"seed phrase").unwrap();
+        assert!(grafted.decrypt(PIN, &ciphertext).is_err());
     }
 
+    /// A public key swapped for another context's does not unlock: otherwise the PIN would still
+    /// verify while `encrypt` sealed data to a key this context cannot open.
     #[test]
-    fn test_secret_context_encrypt_rejects_wrong_device_secret() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET);
+    fn test_secret_context_rejects_a_mismatched_public_key() {
+        let mut ctx = SecretContext::new(PIN);
+        ctx.public_key = SecretContext::new(PIN).public_key;
 
-        assert!(ctx.encrypt(&OTHER_DEVICE_SECRET, b"seed phrase").is_none());
+        assert!(!ctx.verify_pin(PIN));
+        assert!(ctx.update_pin(PIN, NEW_PIN).is_none());
+    }
+
+    /// A low-order public key, which only altered stored bytes could hold, encrypts nothing.
+    #[test]
+    fn test_secret_context_encrypt_rejects_a_low_order_public_key() {
+        let mut ctx = SecretContext::new(PIN);
+        ctx.public_key = [0; 32];
+
+        assert!(ctx.encrypt(b"seed phrase").is_none());
     }
 
     #[test]
     fn test_secret_context_encrypt_after_update_pin_and_restore() {
-        let ctx = SecretContext::new(PIN, &DEVICE_SECRET)
-            .update_pin(PIN, NEW_PIN, &DEVICE_SECRET)
-            .unwrap();
+        let ctx = SecretContext::new(PIN).update_pin(PIN, NEW_PIN).unwrap();
 
         let restored = SecretContext::from_bytes(&ctx.to_bytes()).unwrap();
-        let ciphertext = restored.encrypt(&DEVICE_SECRET, b"seed phrase").unwrap();
+        let ciphertext = restored.encrypt(b"seed phrase").unwrap();
         assert_eq!(
-            restored
-                .decrypt(NEW_PIN, &DEVICE_SECRET, &ciphertext)
-                .unwrap()
-                .as_slice(),
+            restored.decrypt(NEW_PIN, &ciphertext).unwrap().as_slice(),
             b"seed phrase"
         );
     }
