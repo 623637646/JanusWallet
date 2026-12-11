@@ -261,7 +261,7 @@ impl WalletApp {
     /// The database goes first: it holds the PIN record, which the device secret in secure
     /// storage unlocks. Wiping the secret first and then failing to wipe the database would leave
     /// a PIN that can never be verified. The other way round, a failure to clean secure storage
-    /// only leaves a device secret and a failure count behind, which the next PIN reuses and
+    /// only leaves a device secret and a failure count behind, which the next PIN replaces and
     /// clears.
     pub async fn reset_app(&mut self) -> Result<(), WalletError> {
         log::warn!("Resetting the app: clearing the database and secure storage");

@@ -113,7 +113,7 @@ impl PinManager {
             return Err(PinError::PinAlreadySet.into());
         }
         let secret_context = {
-            let device_secret = device_secret(secure_storage).await?;
+            let device_secret = new_device_secret(secure_storage).await?;
             SecretContext::new(pin, &device_secret)
         };
         // A new PIN starts with every attempt. A count left behind by an earlier PIN, which
@@ -133,7 +133,7 @@ impl PinManager {
     /// The PIN record goes first: while it is stored, the device secret is what unlocks it, so
     /// removing the secret first and then failing to write the record would lock the user out.
     /// Once the record is gone, the secret and the counter are harmless leftovers: `create`
-    /// reuses the secret and clears the counter. So a failure to remove them is logged, not
+    /// replaces the secret and clears the counter. So a failure to remove them is logged, not
     /// returned, since the PIN the caller asked to delete is deleted.
     pub(crate) async fn delete_pin(
         &mut self,
@@ -192,8 +192,7 @@ impl PinManager {
     /// Checks `pin`; success clears the failure counter.
     ///
     /// `&mut self` although the PIN itself does not change: a check reads and writes the failure
-    /// counter, and may generate the device secret, so it must not interleave with any other
-    /// PIN operation either.
+    /// counter, so it must not interleave with any other PIN operation either.
     pub(crate) async fn verify_pin(
         &mut self,
         secure_storage: &mut impl SecureStorage,
@@ -216,34 +215,48 @@ impl PinManager {
     }
 }
 
-/// Returns the device secret, generating and storing one on first use.
+/// Reads the device secret of the PIN that is set.
 ///
 /// Zeroized on drop, so it is wiped on every path out of the caller, early returns and
 /// panics included. Callers keep it in a block that ends right after use.
 ///
-/// A stored value that is not exactly 32 bytes is reported as
-/// [`PinError::CorruptedPinData`], never replaced: the stored PIN data is locked under
-/// the original secret, and a fresh one would lock the user out for good.
+/// Never generates one: only [`new_device_secret`], called by `create`, does. A secret that is
+/// missing or not exactly 32 bytes is reported as [`PinError::CorruptedPinData`] and left as it
+/// is. The stored PIN data is locked under the original secret, so a fresh one could never
+/// unlock it: every attempt would count as a wrong PIN until the app reset itself. A secret goes
+/// missing, for one, when a backup restores the database to a new device but not the keychain
+/// item, which never leaves the device it was made on.
 async fn device_secret(
     secure_storage: &mut impl SecureStorage,
 ) -> Result<Zeroizing<DeviceSecret>, WalletError> {
-    if let Some(stored) = secure_storage
+    let Some(stored) = secure_storage
         .read(KEY_NAME_DEVICE_SECRET.to_owned())
         .await?
-    {
-        let stored = Zeroizing::new(stored);
-        let mut device_secret = Zeroizing::new(DeviceSecret::default());
-        if stored.len() != device_secret.len() {
-            log::error!(
-                "Stored device secret is {} bytes, expected {}",
-                stored.len(),
-                device_secret.len()
-            );
-            return Err(PinError::CorruptedPinData.into());
-        }
-        device_secret.copy_from_slice(&stored);
-        return Ok(device_secret);
+    else {
+        log::error!("A PIN is set, but its device secret is missing");
+        return Err(PinError::CorruptedPinData.into());
+    };
+    let stored = Zeroizing::new(stored);
+    let mut device_secret = Zeroizing::new(DeviceSecret::default());
+    if stored.len() != device_secret.len() {
+        log::error!(
+            "Stored device secret is {} bytes, expected {}",
+            stored.len(),
+            device_secret.len()
+        );
+        return Err(PinError::CorruptedPinData.into());
     }
+    device_secret.copy_from_slice(&stored);
+    Ok(device_secret)
+}
+
+/// Generates a device secret for a new PIN and stores it, replacing any left behind by an
+/// earlier PIN that `delete_pin` or a reset could not remove. That one locks nothing any more,
+/// so a fresh secret per PIN costs nothing, and a copy of an old PIN record cannot be unlocked
+/// with the new one.
+async fn new_device_secret(
+    secure_storage: &mut impl SecureStorage,
+) -> Result<Zeroizing<DeviceSecret>, WalletError> {
     let device_secret = SecretContext::generate_device_secret();
     // The copy handed to secure storage crosses the bridge to the host, which owns it from
     // then on, so it cannot be zeroized here. Every copy Rust keeps is.
@@ -572,7 +585,7 @@ mod tests {
     }
 
     /// Once the record is gone the PIN is deleted, whatever happens to the leftovers: a new PIN
-    /// reuses the device secret and starts with every attempt.
+    /// replaces the device secret and starts with every attempt.
     #[tokio::test]
     async fn delete_pin_succeeds_when_the_leftovers_cannot_be_removed() {
         let mut f = Fixture::new().await;
@@ -771,6 +784,49 @@ mod tests {
             Err(WalletError::PinError(PinError::CorruptedPinData))
         ));
         assert_eq!(f.stored(KEY_NAME_DEVICE_SECRET).await, Some(vec![0x11; 31]));
+    }
+
+    /// A device secret gone missing while a PIN is set, as after a backup restored the database
+    /// but not the keychain, is reported, never generated afresh: a new secret could not unlock
+    /// the stored PIN, so even the right PIN would count as wrong until the app reset itself.
+    #[tokio::test]
+    async fn a_missing_device_secret_is_reported_not_generated() {
+        let mut f = Fixture::new().await;
+        f.create(PIN).await.unwrap();
+
+        f.secure_storage
+            .write(KEY_NAME_DEVICE_SECRET.to_owned(), None)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            f.verify_pin(PIN).await,
+            Err(WalletError::PinError(PinError::CorruptedPinData))
+        ));
+        assert!(matches!(
+            f.update_pin(PIN, NEW_PIN).await,
+            Err(WalletError::PinError(PinError::CorruptedPinData))
+        ));
+        assert_eq!(f.stored(KEY_NAME_DEVICE_SECRET).await, None);
+        assert_eq!(f.stored(KEY_NAME_NUMBER_OF_PIN_FAILED).await, None);
+    }
+
+    /// Every PIN gets a device secret of its own, so a secret left behind by an earlier PIN is
+    /// replaced rather than reused.
+    #[tokio::test]
+    async fn create_pin_replaces_a_leftover_device_secret() {
+        let mut f = Fixture::new().await;
+        f.store(KEY_NAME_DEVICE_SECRET, vec![0x11; 32]).await;
+
+        f.create(PIN).await.unwrap();
+
+        let stored = f.stored(KEY_NAME_DEVICE_SECRET).await.unwrap();
+        assert_eq!(stored.len(), 32);
+        assert_ne!(stored, vec![0x11; 32]);
+        assert!(matches!(
+            f.verify_pin(PIN).await,
+            Ok(PinAttemptResult::Success)
+        ));
     }
 
     /// Stored PIN data that cannot be read is reported, not asserted: a panic would happen on
