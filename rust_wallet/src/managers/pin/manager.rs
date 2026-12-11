@@ -78,6 +78,26 @@ pub(crate) const TOTAL_ATTEMPTS: u8 = 3;
 /// removing it would leave that data unreadable but still stored: it goes only with that data,
 /// in a full app reset.
 ///
+/// # Data encrypted under the PIN
+///
+/// Data encrypted to the [`SecretContext`] lives in the database, the PIN record in secure
+/// storage, and the two can part: secure storage lost to a restore on a new device, a reset that
+/// stopped halfway. The rules that keep that from going unnoticed, for when such data exists:
+///
+/// - **Encrypted data needs a PIN record.** While the database holds data encrypted under the
+///   PIN, a missing record is not [`PinStatus::NotSet`] but lost data, and the app asks for a
+///   reset. Offering "create PIN" then would lock that data out for good under a new key pair.
+///   The check only asks whether such data exists; no key is stored beside it.
+/// - **The PIN record is written before the data it protects.** A crash in between leaves a PIN
+///   with nothing under it, which is harmless; the other order would leave data with no PIN.
+///   For the cold wallet the PIN is therefore set in the same flow that creates the wallet.
+/// - **A mismatch is found when decrypting, not at startup.** A record from another install, or
+///   altered data, shows as [`DecryptError::InvalidCiphertext`] once the PIN has unlocked the
+///   context: that, and only that, is reported as damaged data, never a failure to read the
+///   database.
+///
+/// [`DecryptError::InvalidCiphertext`]: rust_secret::secret_context::DecryptError::InvalidCiphertext
+///
 /// After `TOTAL_ATTEMPTS` (3) consecutive failures the attempt reports `Failed(0)`, and
 /// [`crate::app::WalletApp`] resets the app. Once the count is used up, no PIN is checked again
 /// until a reset succeeds.
