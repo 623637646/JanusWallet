@@ -47,27 +47,32 @@ pub enum DecryptError {
 /// only on the functions that return one: a context that comes out of `update_pin` through `?`
 /// counts as used for a function-level `#[must_use]`, and would be dropped without a warning.
 ///
-/// The field order is part of the stored format; see [`StoredContext`].
+/// Not `Serialize` or `Deserialize`: [`to_bytes`](Self::to_bytes) and
+/// [`from_bytes`](Self::from_bytes) are the only way in and out, so the stored form always
+/// carries its version and is always the canonical encoding. That form is [`StoredContext`],
+/// which spells out each version's fields; the fields here are free to change.
 #[must_use]
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct SecretContext {
     salt: Salt,
     public_key: X25519Key,
     encrypted_private_key: symmetric::EncryptedData,
 }
 
-/// What [`SecretContext::to_bytes`] stores.
+/// What [`SecretContext::to_bytes`] stores, one variant per format version.
 ///
 /// postcard writes the variant index as a varint, then each field in declaration order,
 /// recursively, with no names; a `Vec` is a varint length and its items. So this enum and the
 /// field order of every type inside it *are* the stored format: add a new variant for a new
-/// format, and never reorder, retype or remove a field or variant once it has shipped.
-///
-/// `C` lets [`SecretContext::to_bytes`] encode a borrowed `&SecretContext`, which serde writes
-/// exactly as the owned value; decoding always yields the default, an owned `SecretContext`.
+/// format, have [`SecretContext::from_bytes`] turn the old ones into a [`SecretContext`], and
+/// never reorder, retype or remove a field or variant once it has shipped.
 #[derive(Serialize, Deserialize)]
-enum StoredContext<C = SecretContext> {
-    V1(C),
+enum StoredContext {
+    V1 {
+        salt: Salt,
+        public_key: X25519Key,
+        encrypted_private_key: symmetric::EncryptedData,
+    },
 }
 
 /// What [`SecretContext::encrypt`] returns. Only the holder of the PIN can decrypt it, so callers
@@ -166,7 +171,11 @@ impl SecretContext {
     /// against it offline, so it belongs in secure storage.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        encode(&StoredContext::V1(self))
+        encode(&StoredContext::V1 {
+            salt: self.salt,
+            public_key: self.public_key,
+            encrypted_private_key: self.encrypted_private_key.clone(),
+        })
     }
 
     /// Inverse of [`to_bytes`](Self::to_bytes); `None` if the bytes are not the canonical
@@ -174,7 +183,15 @@ impl SecretContext {
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         match decode(bytes)? {
-            StoredContext::V1(ctx) => Some(ctx),
+            StoredContext::V1 {
+                salt,
+                public_key,
+                encrypted_private_key,
+            } => Some(Self {
+                salt,
+                public_key,
+                encrypted_private_key,
+            }),
         }
     }
 
