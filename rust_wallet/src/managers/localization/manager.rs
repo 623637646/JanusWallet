@@ -123,12 +123,7 @@ impl LocalizationManager {
     /// Updates the host locales (BCP-47 tags, most preferred first).
     /// Unparseable tags are ignored.
     pub(crate) fn set_supported_system_languages(&mut self, languages: Vec<String>) {
-        self.system_language.set(
-            languages
-                .into_iter()
-                .filter_map(|s| s.parse().ok())
-                .collect(),
-        );
+        self.system_language.set(parse_languages(&languages));
     }
 
     /// Resolves `text_id` against the effective language: the one the user picked, or else the
@@ -182,6 +177,27 @@ impl LocalizationManager {
             })
             .into_boxed()
     }
+}
+
+/// Resolves `text_id` once, in the bundled language that best matches `system_languages` (BCP-47
+/// tags, most preferred first; unparseable ones are ignored). `None` if no locale defines it.
+///
+/// Needs no [`LocalizationManager`], and so no [`WalletApp`](crate::app::WalletApp): it is for the
+/// one screen shown when the app fails to start, where there is neither, nor the language the
+/// user may have picked. Everything else goes through [`LocalizationManager::lookup`].
+pub fn lookup_in_system_language(text_id: &str, system_languages: &[String]) -> Option<String> {
+    LOCALES.try_lookup(
+        &negotiate_system_language(parse_languages(system_languages)),
+        text_id,
+    )
+}
+
+/// Parses BCP-47 tags, dropping those that do not parse.
+fn parse_languages(languages: &[String]) -> Vec<NegotiatedLanguage> {
+    languages
+        .iter()
+        .filter_map(|language| language.parse().ok())
+        .collect()
 }
 
 /// Picks the bundled language that best matches the system's, falling back to English.
@@ -321,5 +337,23 @@ mod tests {
             lookup(&manager, "no-such-text-id", None).await,
             Err(LocalizationError::LocalizationTextNotFound(id)) if id == "no-such-text-id"
         ));
+    }
+
+    /// Without a `WalletApp`, text still comes in the system's language, and in the fallback
+    /// language for a system language with no locale.
+    #[test]
+    fn lookup_in_system_language_negotiates_from_the_system_languages_alone() {
+        let en = lookup_in_system_language("bootstrap-error-title", &["en-US".to_owned()]);
+        let zh = lookup_in_system_language("bootstrap-error-title", &["zh-Hans-CN".to_owned()]);
+        let fallback = lookup_in_system_language(
+            "bootstrap-error-title",
+            &["fr-FR".to_owned(), "not a tag".to_owned()],
+        );
+
+        assert!(en.is_some());
+        assert!(zh.is_some());
+        assert_ne!(en, zh);
+        assert_eq!(fallback, en);
+        assert_eq!(lookup_in_system_language("no-such-id", &[]), None);
     }
 }

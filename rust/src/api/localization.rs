@@ -14,6 +14,29 @@ pub enum _Language {
     Chinese,
 }
 
+/// Resolves `text_id` once, in the language negotiated from `system_languages` (BCP-47, most
+/// preferred first); `null` if no locale defines it.
+///
+/// Needs no [`Context`]: it is only for the screen shown when `initContext` fails, where there is
+/// none. Everywhere else use the `LocalizedText` widget, which follows the user's language.
+///
+/// ```dart
+/// final title = lookUpTextWithoutContext(
+///   textId: 'bootstrap-error-title',
+///   systemLanguages: ['zh-Hans-CN'],
+/// );
+/// ```
+#[frb(sync)]
+pub fn look_up_text_without_context(
+    text_id: String,
+    system_languages: Vec<String>,
+) -> Option<String> {
+    rust_wallet::managers::localization::manager::lookup_in_system_language(
+        &text_id,
+        &system_languages,
+    )
+}
+
 impl Context {
     /// Streams the user-selected language (`null` = follow system).
     pub async fn language_stream(
