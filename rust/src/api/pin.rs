@@ -2,8 +2,8 @@ use crate::api::context::Context;
 use crate::utils::bridge_helper::{bridge_state_stream, BridgeSubscription};
 use crate::utils::never::BridgeNever;
 use flutter_rust_bridge::{frb, DartFnFuture};
-use rust_wallet::managers::pin::manager::PIN_LENGTH;
-pub use rust_wallet::managers::pin::manager::{PinAttemptResult, PinStatus};
+use rust_wallet::managers::pin::PIN_LENGTH;
+pub use rust_wallet::managers::pin::{PinAttemptResult, PinStatus};
 use zeroize::Zeroizing;
 
 /// Mirror of `rust_wallet`'s `PinAttemptResult` for Dart
@@ -20,9 +20,6 @@ pub enum _PinAttemptResult {
 pub enum _PinStatus {
     NotSet,
     Enabled,
-    /// The PIN record cannot be loaded; the UI offers [`Context::retry_loading`] and
-    /// [`Context::reset_app`], and nothing else.
-    Unreadable,
 }
 
 /// How many digits a PIN has. Rust refuses any other length, so the keypad takes its length
@@ -40,19 +37,14 @@ pub fn pin_length() -> u32 {
 // of its own, and taking it by value is the only way to wrap that buffer in `Zeroizing` so it is
 // wiped once the call ends. The bridge's own transfer buffer is out of reach either way.
 impl Context {
-    /// Streams the [`PinStatus`], replaying the latest value.
+    /// Streams the [`PinStatus`], replaying the latest value. Meaningful only while the storage
+    /// status is `StorageStatus.ready`.
     pub async fn pin_status_stream(
         &self,
         on_next: impl Fn(PinStatus) -> DartFnFuture<()> + Send + 'static,
         on_termination: impl FnOnce(Option<BridgeNever>) -> DartFnFuture<()> + Send + 'static,
     ) -> BridgeSubscription {
         bridge_state_stream(self.wallet_app.pin_status(), on_next, on_termination)
-    }
-
-    /// Loads the PIN record again after it could not be loaded; throws if it still cannot be.
-    pub async fn retry_loading(&mut self) -> anyhow::Result<()> {
-        self.wallet_app.retry_loading().await?;
-        Ok(())
     }
 
     /// Sets the initial PIN. `pin` is the raw digit list (e.g. `[1,2,3,4,5,6]`): [`pin_length`]

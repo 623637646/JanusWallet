@@ -9,8 +9,9 @@ import 'common/localized_text.dart';
 import 'common/reset_wallet_dialog.dart';
 import 'common/toast.dart';
 
-/// Shown instead of the whole app while the PIN record cannot be loaded
-/// (`PinStatus.unreadable`). It offers the only two ways out: retry the
+/// Shown instead of the whole app while the stored data cannot be loaded
+/// (`StorageStatus.unreadable`): the database does not open, or what it holds,
+/// such as the PIN record, does not load. It offers the only two ways out: retry the
 /// load, for a failure that may pass, or reset the wallet. Nothing resets
 /// without the user's confirmation.
 class ResetRequiredScreen extends ConsumerWidget {

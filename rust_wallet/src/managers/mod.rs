@@ -1,6 +1,5 @@
-//! Feature managers. Each one owns a slice of state, exposes it as an observable and persists
-//! mutations through the [`crate::storage`] that [`crate::app::WalletApp`] lends it per call:
-//! managers hold no handle to the database or to secure storage of their own.
+//! Feature state. Each piece owns a slice of state, exposes it as an observable and persists
+//! changes through the database [`WalletApp`](crate::app::WalletApp) lends it per call.
 
 pub mod app_mode;
 pub mod localization;

@@ -23,8 +23,9 @@ pub enum DecryptError {
 ///
 /// The public key is stored in the clear, so data can be encrypted without the PIN; the private
 /// key is encrypted under `Argon2id(pin)`. Nothing here is bound to the device: the caller keeps
-/// the stored bytes where only this device can read them (secure storage), since a 6-digit PIN
-/// alone cannot stop an offline guess.
+/// the stored bytes where only this device can read them (a database encrypted under a
+/// [`DatabaseKey`](crate::database_key::DatabaseKey) that only this device holds), since a
+/// 6-digit PIN alone cannot stop an offline guess.
 ///
 /// ```
 /// use rust_secret::secret_context::SecretContext;
@@ -168,7 +169,7 @@ impl SecretContext {
     }
 
     /// Serializes for persistence. Contains no plaintext secret, but a PIN guess can be checked
-    /// against it offline, so it belongs in secure storage.
+    /// against it offline, so it belongs where only this device can read it.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         encode(&StoredContext::V1 {

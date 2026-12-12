@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../rust/utils/never.dart';
 import 'rust_stream_builder.dart';
 
 /// A [Text] whose content is resolved from the Fluent `textId` and re-renders
@@ -25,7 +26,7 @@ class LocalizedText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return RustStreamBuilder<String, String>(
+    return RustStreamBuilder<String, BridgeNever>(
       keys: [textId, args],
       initialData: '',
       subscriptionBuilder: (rustContext, onNext, onTermination) {

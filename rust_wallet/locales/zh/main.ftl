@@ -44,6 +44,3 @@ reset-required-message = 本机上保护这个钱包的数据无法读取。如�
 reset-required-retry = 重试
 reset-required-retry-failed = 仍然无法读取数据。
 reset-required-reset = 重置钱包
-bootstrap-error-title = 应用无法启动
-bootstrap-error-message = 无法打开本机的钱包数据。请重试；如果一直失败，请重启设备后再试。
-bootstrap-error-retry = 重试

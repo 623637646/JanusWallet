@@ -82,6 +82,7 @@ It combines the **convenience of a hot wallet** with the **security of a cold wa
 - [Flutter SDK](https://flutter.dev/docs/get-started/install) (≥ 3.12)
 - [Rust toolchain](https://rustup.rs/) (stable)
 - Platform-specific build tools (Xcode for iOS/macOS, Android SDK, etc.)
+- `perl` and `make`: the database is SQLCipher, built from source together with OpenSSL
 
 ### Build & Run
 

@@ -1,7 +1,10 @@
+//! The host's secure storage (Keychain / Keystore). The app keeps one thing there: the key the
+//! database is encrypted under.
+
 use futures::future::BoxFuture;
 use thiserror::Error;
 
-/// Errors reported by the host's secure storage (Keychain / Keystore).
+/// A secure-storage call the host reports as failed, with the host's message.
 #[derive(Error, Debug)]
 pub enum SecureStorageError {
     #[error("Read failed: {0}")]
@@ -10,62 +13,40 @@ pub enum SecureStorageError {
     #[error("Write failed: {0}")]
     WriteFailed(String),
 
+/// What a host callback returns.
     #[error("Clean failed: {0}")]
     CleanFailed(String),
 }
 
-/// Key/value store for small secrets (the PIN record, the PIN failure counter).
-///
-/// Implemented by [`HostSecureStorage`] in production and by a mock in
-/// tests. Reads take `&self`; everything that changes stored data, writes and
-/// [`clean`](Self::clean), takes `&mut self`, so code holding only `&WalletApp` cannot change it.
 pub trait SecureStorage {
-    /// Stores `data` under `key`; `None` deletes the key.
     fn write(
         &mut self,
         key: String,
         data: Option<Vec<u8>>,
     ) -> impl Future<Output = Result<(), SecureStorageError>>;
 
-    /// Returns the value for `key`, or `None` if absent.
     fn read(
         &self,
         key: String,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, SecureStorageError>>;
 
-    /// Deletes every key owned by the app.
     fn clean(&mut self) -> impl Future<Output = Result<(), SecureStorageError>>;
 }
 
-/// Host callback: `(key, Some(data))` writes, `(key, None)` deletes.
+/// Secure storage, through callbacks the host (Dart) supplies.
 pub type SecureStorageWriter = Box<
     dyn Fn(String, Option<Vec<u8>>) -> BoxFuture<'static, Result<(), SecureStorageError>>
         + Send
         + Sync,
 >;
 
-/// Host callback: reads `key`.
 pub type SecureStorageReader = Box<
     dyn Fn(String) -> BoxFuture<'static, Result<Option<Vec<u8>>, SecureStorageError>> + Send + Sync,
 >;
 
-/// Host callback: deletes all keys.
 pub type SecureStorageCleaner =
     Box<dyn Fn() -> BoxFuture<'static, Result<(), SecureStorageError>> + Send + Sync>;
 
-/// [`SecureStorage`] that forwards to the host-provided closures.
-///
-/// Deliberately not `Clone`: [`crate::app::WalletApp`] owns the only handle, so secure storage
-/// can only be reached through it, and every change to it is serialized by `&mut WalletApp`.
-///
-/// ```
-/// use rust_wallet::storage::secure_storage::{SecureStorageError, SecureStorageWriter};
-///
-/// // A writer that rejects everything; readers/cleaners follow the same shape.
-/// let writer: SecureStorageWriter = Box::new(|key, _data| {
-///     Box::pin(async move { Err(SecureStorageError::WriteFailed(format!("{key}: read-only"))) })
-/// });
-/// ```
 pub struct HostSecureStorage {
     writer: SecureStorageWriter,
     reader: SecureStorageReader,
@@ -77,6 +58,18 @@ impl HostSecureStorage {
         writer: SecureStorageWriter,
         reader: SecureStorageReader,
         cleaner: SecureStorageCleaner,
+    /// `read_key` returns the stored database key, `None` if there is none; `write_key` stores
+    /// one, replacing any; `clear` deletes everything the app keeps in secure storage.
+    ///
+    /// ```
+    /// use rust_wallet::storage::secure_storage::SecureStorage;
+    ///
+    /// let secure_storage = SecureStorage::new(
+    ///     || Box::pin(async { Ok(None) }),
+    ///     |_key| Box::pin(async { Ok(()) }),
+    ///     || Box::pin(async { Ok(()) }),
+    /// );
+    /// ```
     ) -> Self {
         Self {
             writer,
@@ -92,8 +85,6 @@ impl SecureStorage for HostSecureStorage {
         key: String,
         data: Option<Vec<u8>>,
     ) -> Result<(), SecureStorageError> {
-        // Routine traffic, so `debug`: at `warn` every read and write of normal operation drowns
-        // out the entries that really are warnings. Only the key is logged, never the value.
         log::debug!("Secure storage write: {key}");
         (self.writer)(key.clone(), data).await.inspect_err(|error| {
             log::error!("Secure storage write failed for {key}: {error}");
@@ -115,68 +106,70 @@ impl SecureStorage for HostSecureStorage {
     }
 }
 
-/// In-memory [`SecureStorage`] with optional injected failures, for tests.
+/// Secure storage for tests.
 #[cfg(test)]
-pub(crate) mod mock_secure_storage {
+pub(crate) mod fake {
     use super::*;
-    use std::collections::{HashMap, HashSet};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
-    /// Not `Clone`, like the real one: a test owns it and lends it to the code under test.
-    #[derive(Debug, Default)]
-    pub(crate) struct MockSecureStorage {
-        data: HashMap<String, Vec<u8>>,
-        read_failure: bool,
-        /// Keys whose writes fail.
-        failing_keys: HashSet<String>,
+    /// Shared, like the host's: it outlives one `WalletApp`, so the next one started finds what
+    /// it held, as a relaunch would. Its reads, or its clears, can be made to fail.
+    #[derive(Clone, Default)]
+    pub(crate) struct FakeSecureStorage(Arc<State>);
+
+    #[derive(Default)]
+    struct State {
+        key: Mutex<Option<Vec<u8>>>,
+        fail_reads: AtomicBool,
+        fail_clears: AtomicBool,
     }
 
-    impl MockSecureStorage {
-        pub(crate) fn new() -> Self {
-            Self::default()
+    impl FakeSecureStorage {
+        pub(crate) fn key(&self) -> Option<Vec<u8>> {
+            self.0.key.lock().unwrap().clone()
         }
 
-        /// Makes every later read fail, or succeed again.
-        pub(crate) fn fail_reads(&mut self, fail: bool) {
-            self.read_failure = fail;
+        pub(crate) fn set_key(&self, key: Option<Vec<u8>>) {
+            *self.0.key.lock().unwrap() = key;
         }
 
-        /// Makes every later write to `key` fail, or succeed again.
-        pub(crate) fn fail_writes_to(&mut self, key: &str, fail: bool) {
-            if fail {
-                self.failing_keys.insert(key.to_owned());
-            } else {
-                self.failing_keys.remove(key);
-            }
-        }
-    }
-
-    impl SecureStorage for MockSecureStorage {
-        async fn write(
-            &mut self,
-            key: String,
-            data: Option<Vec<u8>>,
-        ) -> Result<(), SecureStorageError> {
-            if self.failing_keys.contains(&key) {
-                return Err(SecureStorageError::WriteFailed("write denied".to_owned()));
-            }
-            match data {
-                Some(data) => self.data.insert(key, data),
-                None => self.data.remove(&key),
-            };
-            Ok(())
+        pub(crate) fn fail_reads(&self, fail: bool) {
+            self.0.fail_reads.store(fail, Ordering::Relaxed);
         }
 
-        async fn read(&self, key: String) -> Result<Option<Vec<u8>>, SecureStorageError> {
-            if self.read_failure {
-                Err(SecureStorageError::ReadFailed("read denied".to_owned()))
-            } else {
-                Ok(self.data.get(&key).cloned())
-            }
+        pub(crate) fn fail_clears(&self, fail: bool) {
+            self.0.fail_clears.store(fail, Ordering::Relaxed);
         }
 
-        async fn clean(&mut self) -> Result<(), SecureStorageError> {
-            self.data.clear();
-            Ok(())
+        /// A [`SecureStorage`] backed by this one.
+        pub(crate) fn secure_storage(&self) -> SecureStorage {
+            let (reader, writer, clearer) = (self.0.clone(), self.0.clone(), self.0.clone());
+            SecureStorage::new(
+                move || {
+                    let result = if reader.fail_reads.load(Ordering::Relaxed) {
+                        Err(SecureStorageError("read denied".to_owned()))
+                    } else {
+                        Ok(reader.key.lock().unwrap().clone())
+                    };
+                    Box::pin(async move { result })
+                },
+                move |key| {
+                    *writer.key.lock().unwrap() = Some(key);
+                    Box::pin(async { Ok(()) })
+                },
+                move || {
+                    let result = if clearer.fail_clears.load(Ordering::Relaxed) {
+                        Err(SecureStorageError("clear denied".to_owned()))
+                    } else {
+                        *clearer.key.lock().unwrap() = None;
+                        Ok(())
+                    };
+                    Box::pin(async move { result })
+                },
+            )
         }
     }
 }

@@ -206,7 +206,7 @@ class _PinBottomSheetState extends ConsumerState<PinBottomSheet> {
           break;
       }
     } catch (error, stackTrace) {
-      // A failure here is the operation going wrong — secure storage, the database — not a wrong
+      // A failure here is the operation going wrong — the database, say — not a wrong
       // PIN. Reporting it as 'pin-incorrect' would send the user guessing again and could burn
       // the remaining attempts, which wipes the wallet.
       logger.e('PIN operation failed', error: error, stackTrace: stackTrace);

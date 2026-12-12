@@ -1,29 +1,26 @@
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../rust/api/app_mode.dart';
-import '../rust/api/pin.dart';
+import '../rust/api/storage.dart';
 import '../rust/utils/never.dart';
-import '../utils/app_context.dart';
 import '../utils/design_tokens.dart';
 import 'common/rust_stream_builder.dart';
 import 'common/loading_overlay.dart';
 import 'onboarding_screen.dart';
-import 'bootstrap_error_screen.dart';
 import 'reset_required_screen.dart';
 import 'cold_wallet_home.dart';
 import 'hot_wallet_home.dart';
 
-/// Root widget: waits for [appContextProvider], then renders the
-/// `MaterialApp` for the current [AppMode] and animates mode switches, or the
-/// reset screen while the PIN record cannot be loaded.
+/// Root widget: renders the `MaterialApp` for the current [AppMode] and
+/// animates mode switches, or the reset screen while the stored data cannot be
+/// loaded.
 ///
 /// ```dart
 /// runApp(const ProviderScope(child: MyApp()));
 /// ```
-class MyApp extends ConsumerWidget {
+class MyApp extends StatelessWidget {
   const MyApp({super.key});
 
   static final Map<AppMode, GlobalKey> _appKeys = {
@@ -33,46 +30,29 @@ class MyApp extends ConsumerWidget {
   };
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final contextAsync = ref.watch(appContextProvider);
-
-    return contextAsync.when(
-      skipLoadingOnRefresh: false,
-      loading: () => const SizedBox.shrink(),
-      // `initAppContext` has logged the error; the user gets a retry.
-      error: (error, stack) =>
-          _buildApp(mode: AppMode.init, home: const BootstrapErrorScreen()),
-      data: (rustContext) {
-        // A PIN record the app cannot load replaces the whole app with the
-        // reset screen, whatever the mode: nothing else can work then.
-        return RustStreamBuilder<PinStatus, BridgeNever>(
-          subscriptionBuilder: (rustContext, onNext, onTermination) =>
-              rustContext.pinStatusStream(
-                onNext: onNext,
-                onTermination: onTermination,
-              ),
-          builder: (context, pinStatus) {
-            switch (pinStatus) {
-              case PinStatus.unreadable:
-                return _buildApp(
-                  mode: AppMode.init,
-                  home: const ResetRequiredScreen(),
-                );
-              case PinStatus.notSet:
-              case PinStatus.enabled:
-                return RustStreamBuilder<AppMode, BridgeNever>(
-                  subscriptionBuilder: (rustContext, onNext, onTermination) =>
-                      rustContext.appModeStream(
-                        onNext: onNext,
-                        onTermination: onTermination,
-                      ),
-                  builder: (context, mode) {
-                    return AppModeRevealSwitcher(mode: mode);
-                  },
-                );
-            }
-          },
-        );
+  Widget build(BuildContext context) {
+    // Stored data the app cannot load replaces the whole app with the reset
+    // screen, whatever the mode: nothing else can work then.
+    return RustStreamBuilder<StorageStatus, BridgeNever>(
+      subscriptionBuilder: (rustContext, onNext, onTermination) => rustContext
+          .storageStatusStream(onNext: onNext, onTermination: onTermination),
+      builder: (context, storageStatus) {
+        switch (storageStatus) {
+          case StorageStatus.unreadable:
+            return _buildApp(
+              mode: AppMode.init,
+              home: const ResetRequiredScreen(),
+            );
+          case StorageStatus.ready:
+            return RustStreamBuilder<AppMode, BridgeNever>(
+              subscriptionBuilder: (rustContext, onNext, onTermination) =>
+                  rustContext.appModeStream(
+                    onNext: onNext,
+                    onTermination: onTermination,
+                  ),
+              builder: (context, mode) => AppModeRevealSwitcher(mode: mode),
+            );
+        }
       },
     );
   }

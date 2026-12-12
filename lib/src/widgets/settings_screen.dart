@@ -83,9 +83,6 @@ class SettingsScreen extends ConsumerWidget {
           onTap: () =>
               PinBottomSheet.show(context, mode: PinBottomSheetMode.modify),
         );
-      case PinStatus.unreadable:
-        // Never shown: `MyApp` replaces the whole app with the reset screen.
-        return const SizedBox.shrink();
     }
   }
 

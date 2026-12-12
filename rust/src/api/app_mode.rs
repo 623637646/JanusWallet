@@ -2,7 +2,7 @@ use crate::api::context::Context;
 use crate::utils::bridge_helper::{bridge_state_stream, BridgeSubscription};
 use crate::utils::never::BridgeNever;
 use flutter_rust_bridge::{frb, DartFnFuture};
-pub use rust_wallet::managers::app_mode::entities::AppMode;
+pub use rust_wallet::managers::app_mode::AppMode;
 
 /// Mirror of `rust_wallet`'s `AppMode` for Dart.
 #[frb(mirror(AppMode))]

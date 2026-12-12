@@ -2,11 +2,12 @@ use crate::utils::bridge_helper::{bridge_event_stream, BridgeSubscription};
 use flutter_rust_bridge::{frb, DartFnFuture, PanicBacktrace};
 pub use rust_wallet::logger::{LogEntry, LogLevel};
 use rust_wallet::{
-    app::WalletApp, logger::get_logger_observable, storage::secure_storage::SecureStorageError,
+    app::WalletApp,
+    logger::get_logger_observable,
+    storage::secure_storage::{SecureStorage, SecureStorageError},
 };
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
-use std::{future::Future, pin::Pin};
 
 /// FRB entry point, run once by `RustLib.init()`. Enables panic backtraces.
 #[flutter_rust_bridge::frb(init)]
@@ -19,8 +20,6 @@ pub async fn init_rust() {
 /// keeping the newest, which are the ones closest to whatever caused the burst; the bridge logs a
 /// warning saying how many.
 const LOG_BUFFER_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
-
-type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[frb(mirror(LogEntry))]
 pub struct _LogEntry {
@@ -41,32 +40,32 @@ pub enum _LogLevel {
 
 /// Boots the Rust core and returns the [`Context`] every other API hangs off.
 ///
-/// Dart supplies the log sink and the secure-storage callbacks; a callback
-/// reports failure by returning an error message (`Some(msg)`), success by
-/// returning `null`.
+/// Dart supplies the log sink and the secure-storage callbacks, which keep the one entry the app
+/// has there, the database key. A callback reports failure by returning an error message,
+/// success by returning `null`.
+///
+/// Never fails: stored data that cannot be loaded leaves the storage `StorageStatus.unreadable`,
+/// and the app offers a retry and a reset.
 ///
 /// ```dart
 /// final context = await initContext(
 ///   workingDir: await getDatabasesPath(),
 ///   logger: logFromRust,
-///   secureStorageWriter: (key, data) async { /* write or delete */ return null; },
-///   secureStorageReader: (key) async => (bytesOrNull, null),
-///   secureStorageCleaner: () async => null,
+///   readDatabaseKey: () async => (bytesOrNull, null),
+///   writeDatabaseKey: (key) async => null,
+///   clearSecureStorage: () async => null,
 /// );
 /// ```
 pub async fn init_context(
     working_dir: String,
     logger: impl Fn(LogEntry) -> DartFnFuture<()> + Send + 'static,
-    secure_storage_writer: impl Fn(String, Option<Vec<u8>>) -> DartFnFuture<Option<String>>
+    read_database_key: impl Fn() -> DartFnFuture<(Option<Vec<u8>>, Option<String>)>
         + Send
         + Sync
         + 'static,
-    secure_storage_reader: impl Fn(String) -> DartFnFuture<(Option<Vec<u8>>, Option<String>)>
-        + Send
-        + Sync
-        + 'static,
-    secure_storage_cleaner: impl Fn() -> DartFnFuture<Option<String>> + Send + Sync + 'static,
-) -> anyhow::Result<Context> {
+    write_database_key: impl Fn(Vec<u8>) -> DartFnFuture<Option<String>> + Send + Sync + 'static,
+    clear_secure_storage: impl Fn() -> DartFnFuture<Option<String>> + Send + Sync + 'static,
+) -> Context {
     // Must init logger first
     let _log_subscription = bridge_event_stream(
         get_logger_observable(),
@@ -77,55 +76,36 @@ pub async fn init_context(
         |_: Option<Infallible>| Box::pin(async {}),
     );
 
-    let secure_storage_writer = Box::new(
-        move |key: String,
-              data: Option<Vec<u8>>|
-              -> BoxFuture<'static, Result<(), SecureStorageError>> {
-            let future = secure_storage_writer(key, data);
+    let secure_storage = SecureStorage::new(
+        move || {
+            let future = read_database_key();
             Box::pin(async move {
                 match future.await {
-                    Some(error) => Err(SecureStorageError::WriteFailed(error)),
-                    None => Ok(()),
+                    (_, Some(error)) => Err(SecureStorageError(error)),
+                    (key, None) => Ok(key),
                 }
             })
         },
-    );
-    let secure_storage_reader = Box::new(
-        move |key: String| -> BoxFuture<'static, Result<Option<Vec<u8>>, SecureStorageError>> {
-            let future = secure_storage_reader(key);
-            Box::pin(async {
-                match future.await {
-                    (_, Some(error)) => Err(SecureStorageError::ReadFailed(error)),
-                    (data, None) => Ok(data),
-                }
-            })
+        move |key| {
+            let future = write_database_key(key);
+            Box::pin(async move { failure(future.await) })
+        },
+        move || {
+            let future = clear_secure_storage();
+            Box::pin(async move { failure(future.await) })
         },
     );
-    let secure_storage_cleaner = Box::new(
-        move || -> BoxFuture<'static, Result<(), SecureStorageError>> {
-            let future = secure_storage_cleaner();
-            Box::pin(async {
-                match future.await {
-                    Some(error) => Err(SecureStorageError::CleanFailed(error)),
-                    None => Ok(()),
-                }
-            })
-        },
-    );
+    let wallet_app = WalletApp::new(working_dir.into(), secure_storage).await;
 
-    let wallet_app = WalletApp::builder()
-        .working_dir(working_dir.into())
-        .secure_storage_writer(secure_storage_writer)
-        .secure_storage_reader(secure_storage_reader)
-        .secure_storage_cleaner(secure_storage_cleaner)
-        .build()
-        .await?;
-
-    let context = Context {
+    Context {
         wallet_app,
         _log_subscription,
-    };
-    Ok(context)
+    }
+}
+
+/// A Dart callback's answer: an error message, or `None` for success.
+fn failure(error: Option<String>) -> Result<(), SecureStorageError> {
+    error.map_or(Ok(()), |error| Err(SecureStorageError(error)))
 }
 
 /// Opaque handle to the running wallet core. Obtain it from [`init_context`];
@@ -146,8 +126,8 @@ pub struct Context {
 }
 
 impl Context {
-    /// Wipes secure storage and the database. Irreversible; the app mode
-    /// stream then emits `AppMode.init`.
+    /// Wipes secure storage and the database, and starts again on a new one. Irreversible; the
+    /// app mode stream then emits `AppMode.init`, and the storage status `StorageStatus.ready`.
     ///
     /// ```dart
     /// await ref.appContext.resetApp();

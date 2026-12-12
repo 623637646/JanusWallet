@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -6,7 +5,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:janus_wallet/src/utils/logger.dart';
 
 /// Keychain / Keystore access exposed as the three closures `initContext`
-/// expects. Values are base64-encoded; a closure returns an error message on
+/// expects. Rust keeps a single entry here: the key the whole database is
+/// encrypted under, base64-encoded. A closure returns an error message on
 /// failure and `null` on success.
 ///
 /// ```dart
@@ -14,9 +14,9 @@ import 'package:janus_wallet/src/utils/logger.dart';
 /// final context = await initContext(
 ///   workingDir: dir,
 ///   logger: logFromRust,
-///   secureStorageWriter: storage.writer(),
-///   secureStorageReader: storage.reader(),
-///   secureStorageCleaner: storage.cleaner(),
+///   readDatabaseKey: storage.readDatabaseKey,
+///   writeDatabaseKey: storage.writeDatabaseKey,
+///   clearSecureStorage: storage.clear,
 /// );
 /// ```
 class SecureStorageManager {
@@ -29,10 +29,11 @@ class SecureStorageManager {
 
     // Never wipe on error: an unreadable entry (OS upgrade, a restore from a
     // backup made before the app opted out of backups, damaged Keystore) must
-    // surface as an error, not as a silently erased store. Erasing loses the PIN record and with it the key to everything
-    // it protects, while Rust answers a read error with a reset screen that
-    // also offers a retry, and resets only if the user confirms. Read and
-    // write failures reach Rust through the closures below.
+    // surface as an error, not as a silently erased store. Erasing loses the
+    // database key and with it everything the database holds, while Rust
+    // answers a read error with a reset screen that also offers a retry, and
+    // resets only if the user confirms. Read and write failures reach Rust
+    // through the closures below.
     aOptions: AndroidOptions(
       resetOnError: false,
       migrateOnAlgorithmChange: true,
@@ -46,59 +47,51 @@ class SecureStorageManager {
     ),
   );
 
-  /// `(key, data)` writes; `(key, null)` deletes.
-  FutureOr<String?> Function(String, Uint8List?) writer() {
-    return (key, data) async {
-      try {
-        if (data == null) {
-          await _storage.delete(key: key);
-        } else {
-          await _storage.write(key: key, value: base64Encode(data));
-        }
-        return null;
-      } catch (error, stackTrace) {
-        logger.e(
-          'Secure storage write failed',
-          error: error,
-          stackTrace: stackTrace,
-        );
-        return error.toString();
-      }
-    };
+  static const _databaseKey = 'database_key';
+
+  /// Stores the database key, replacing any.
+  Future<String?> writeDatabaseKey(Uint8List key) async {
+    try {
+      await _storage.write(key: _databaseKey, value: base64Encode(key));
+      return null;
+    } catch (error, stackTrace) {
+      logger.e(
+        'Secure storage write failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return error.toString();
+    }
   }
 
-  /// Returns `(value, null)` — `value` is `null` when the key is absent.
-  FutureOr<(Uint8List?, String?)> Function(String) reader() {
-    return (key) async {
-      try {
-        final value = await _storage.read(key: key);
-        if (value == null) return (null, null);
-        return (base64Decode(value), null);
-      } catch (error, stackTrace) {
-        logger.e(
-          'Secure storage read failed',
-          error: error,
-          stackTrace: stackTrace,
-        );
-        return (null, error.toString());
-      }
-    };
+  /// Returns `(key, null)`; `key` is `null` when none is stored.
+  Future<(Uint8List?, String?)> readDatabaseKey() async {
+    try {
+      final value = await _storage.read(key: _databaseKey);
+      if (value == null) return (null, null);
+      return (base64Decode(value), null);
+    } catch (error, stackTrace) {
+      logger.e(
+        'Secure storage read failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return (null, error.toString());
+    }
   }
 
-  /// Deletes every key stored by this app.
-  FutureOr<String?> Function() cleaner() {
-    return () async {
-      try {
-        await _storage.deleteAll();
-        return null;
-      } catch (error, stackTrace) {
-        logger.e(
-          'Secure storage clean failed',
-          error: error,
-          stackTrace: stackTrace,
-        );
-        return error.toString();
-      }
-    };
+  /// Deletes everything this app keeps in secure storage.
+  Future<String?> clear() async {
+    try {
+      await _storage.deleteAll();
+      return null;
+    } catch (error, stackTrace) {
+      logger.e(
+        'Secure storage clear failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return error.toString();
+    }
   }
 }

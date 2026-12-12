@@ -9,11 +9,14 @@ thiserror = "2.0.21"
 zeroize = "1.9.2"
 strum = "0.28"
 strum_macros = "0.28"
-bon = "3.10.3"
 futures = "0.3.34"
 tokio = { version = "1.54.1", features = ["full"] }
 rx-rust = { version = "4.0.0", features = ["tokio-scheduler"] }
 sea-orm = { version = "2.0.4", features = [ "sqlx-sqlite", "runtime-tokio-rustls", "macros", "schema-sync", "entity-registry" ] }
+# Not used directly: the feature turns the SQLite that sqlx links into SQLCipher, built from
+# source with OpenSSL linked in statically. Keep the version the one sqlx-sqlite depends on, or
+# Cargo builds a second libsqlite3-sys and refuses to link both.
+libsqlite3-sys = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
 fluent-templates = "0.15.1"
 fluent-bundle = "0.16.0"
 fluent-langneg = "0.14.2"

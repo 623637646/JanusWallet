@@ -28,7 +28,8 @@ fn argon2() -> Argon2<'static> {
 ///
 /// The result is deterministic for the same PIN and salt, and is zeroized on drop. A 6-digit PIN
 /// has only a million values, so Argon2 alone does not stop an offline guess: the stored context
-/// must stay where only this device can read it, which is why it lives in secure storage.
+/// must stay where only this device can read it, which is why it lives in a database encrypted
+/// under a key that only this device's secure storage holds.
 pub(crate) fn derive_pin_key(pin: &[u8], salt: &Salt) -> Zeroizing<AesKey> {
     let mut output = Zeroizing::new(AesKey::default());
 

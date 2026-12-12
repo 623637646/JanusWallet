@@ -8,48 +8,40 @@ import 'package:janus_wallet/src/utils/logger.dart';
 import 'package:janus_wallet/src/utils/secure_storage.dart';
 import 'package:sqflite/sqflite.dart';
 
-/// Boots the Rust core once and keeps the [Context] alive for the app.
+/// The Rust [Context], booted by `main` before the app starts and injected
+/// with `overrideWithValue`. Read it through [AppContextRef.appContext].
+final appContextProvider = Provider<Context>(
+  (ref) => throw StateError('appContextProvider is set up by main'),
+);
+
+/// Boots the Rust core, pushes the system locales to it, and keeps them in
+/// step for the life of the app. A failure here is fatal: the app cannot
+/// start, and the error is logged.
 ///
 /// ```dart
-/// // Reactive (root only):
-/// ref.watch(appContextProvider).when(data: ..., loading: ..., error: ...);
-/// // Synchronous, after the app has booted:
-/// await ref.appContext.setAppMode(appMode: AppMode.coldWallet);
+/// final context = await initAppContext();
+/// runApp(ProviderScope(
+///   overrides: [appContextProvider.overrideWithValue(context)],
+///   child: const MyApp(),
+/// ));
 /// ```
-final appContextProvider = FutureProvider<Context>((ref) async {
-  final context = await initAppContext();
-
-  // Listen for system language changes for as long as this provider lives.
-  // A WidgetsBindingObserver is used instead of overwriting
-  // `PlatformDispatcher.instance.onLocaleChanged`, which would silently break
-  // Flutter's own locale handling (the binding installs its own callback).
-  final observer = _SystemLocaleObserver(context);
-  WidgetsBinding.instance.addObserver(observer);
-  ref.onDispose(() => WidgetsBinding.instance.removeObserver(observer));
-
-  return context;
-});
-
-/// Creates the Rust [Context]: database path, secure-storage closures, FFI
-/// init, then pushes the current system locales for i18n negotiation.
 Future<Context> initAppContext() async {
   try {
     final workingDir = await getDatabasesPath();
-    final secureStorageManager = SecureStorageManager();
-    final writer = secureStorageManager.writer();
-    final reader = secureStorageManager.reader();
-    final cleaner = secureStorageManager.cleaner();
+    final secureStorage = SecureStorageManager();
 
     final context = await initContext(
       workingDir: workingDir,
       logger: logFromRust,
-      secureStorageWriter: writer,
-      secureStorageReader: reader,
-      secureStorageCleaner: cleaner,
+      readDatabaseKey: secureStorage.readDatabaseKey,
+      writeDatabaseKey: secureStorage.writeDatabaseKey,
+      clearSecureStorage: secureStorage.clear,
     );
 
-    // Set initial system languages
     await _updateSystemLanguages(context);
+    // A WidgetsBindingObserver rather than `PlatformDispatcher.onLocaleChanged`,
+    // which would replace the callback Flutter's own locale handling installs.
+    WidgetsBinding.instance.addObserver(_SystemLocaleObserver(context));
 
     logger.i('App context initialized (workingDir: $workingDir)');
     return context;
@@ -84,9 +76,8 @@ Future<void> _updateSystemLanguages(Context context) async {
   await context.setSystemLanguages(languages: languages);
 }
 
-/// Synchronous access to the booted [Context] from any `ConsumerWidget`.
+/// Access to the [Context] from any `ConsumerWidget`.
 extension AppContextRef on WidgetRef {
-  /// The Rust [Context]. Throws if [appContextProvider] has not resolved yet,
-  /// which cannot happen below `MyApp`'s `data:` branch.
-  Context get appContext => read(appContextProvider).requireValue;
+  /// The Rust [Context].
+  Context get appContext => read(appContextProvider);
 }

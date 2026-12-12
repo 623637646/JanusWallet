@@ -90,7 +90,7 @@ class _ToastWidgetState extends ConsumerState<_ToastWidget>
   late Animation<Offset> _offsetAnimation;
   late Animation<double> _fadeAnimation;
 
-  Future<BridgeSubscription>? _subFuture;
+  late final Future<BridgeSubscription> _subscription;
   String? _resolvedText;
   Timer? _timer;
 
@@ -114,25 +114,19 @@ class _ToastWidgetState extends ConsumerState<_ToastWidget>
     ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeIn));
 
     // Resolve the text, then start the dismiss timer.
-    final appContext = ref.read(appContextProvider).value;
-    if (appContext != null) {
-      _subFuture = appContext.lookUpText(
-        textId: widget.textId,
-        args: widget.args,
-        onNext: (text) {
-          if (mounted && _resolvedText == null) {
-            setState(() {
-              _resolvedText = text;
-            });
-            _startTimer(text);
-          }
-        },
-        onTermination: (_) {},
-      );
-    } else {
-      _resolvedText = widget.textId;
-      _startTimer(widget.textId);
-    }
+    _subscription = ref.appContext.lookUpText(
+      textId: widget.textId,
+      args: widget.args,
+      onNext: (text) {
+        if (mounted && _resolvedText == null) {
+          setState(() {
+            _resolvedText = text;
+          });
+          _startTimer(text);
+        }
+      },
+      onTermination: (_) {},
+    );
 
     _controller.forward();
   }
@@ -154,7 +148,7 @@ class _ToastWidgetState extends ConsumerState<_ToastWidget>
   @override
   void dispose() {
     _timer?.cancel();
-    _subFuture?.then((sub) => sub.dispose());
+    _subscription.then((sub) => sub.dispose());
     _controller.dispose();
     super.dispose();
   }
