@@ -84,8 +84,19 @@ impl WalletApp {
     /// Whether the stored data can be read; replays the latest value. While it is
     /// [`StorageStatus::Unreadable`] the UI offers only [`retry_loading`](Self::retry_loading)
     /// and [`reset_app`](Self::reset_app).
+    pub fn storage_status(&self) -> PublishedObservable<StorageStatus> {
+        self.storage.status()
+    }
+
     /// Loads the stored data again while it is unreadable, for a failure that may pass, such as
     /// secure storage busy for a moment. An error if it still cannot be loaded.
+    pub async fn retry_loading(&mut self) -> Result<(), WalletError> {
+        if self.storage.is_ready() {
+            return Ok(());
+        }
+        self.load().await
+    }
+
     /// Wipes secure storage and the database, and starts again on a new, empty database, which
     /// puts every feature back to its default. Irreversible.
     ///
@@ -94,6 +105,30 @@ impl WalletApp {
     /// here. And it must stay open to whoever has lost the PIN, or whose stored data cannot be
     /// read, since a reset is their only way out. The cost, accepted: anyone holding the unlocked
     /// phone can wipe the wallet.
+    pub async fn reset_app(&mut self) -> Result<(), WalletError> {
+        log::warn!("Resetting the app");
+        self.storage
+            .wipe()
+            .await
+            .inspect_err(|error| log::error!("The reset did not finish the wipe: {error}"))?;
+        self.load().await
+    }
+
     /// Opens the database and loads every feature from it; only called while it is closed.
+    ///
     /// The database is attached only once every feature has loaded from it: on any failure it
     /// is dropped again, so the app is never left on one it could not fully load.
+    async fn load(&mut self) -> Result<(), WalletError> {
+        async {
+            let database = self.storage.open().await?;
+            self.app_mode.load(&database).await?;
+            self.localization.load(&database).await?;
+            self.pin.load(&database).await?;
+            self.storage.attach(database);
+            Ok::<_, WalletError>(())
+        }
+        .await
+        .inspect(|()| log::info!("Stored data loaded"))
+        .inspect_err(|error| log::error!("The stored data cannot be loaded: {error}"))
+    }
+}

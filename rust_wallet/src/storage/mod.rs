@@ -15,26 +15,70 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 /// Whether the stored data can be read, as the UI sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageStatus {
     /// The database is open and every manager has loaded from it.
+    Ready,
+
     /// The stored data cannot be loaded: the database does not open, or a manager cannot load
     /// what it holds. Nothing can be read or written; the app offers only a retry
     /// ([`WalletApp::retry_loading`](crate::app::WalletApp::retry_loading)) and a reset
     /// ([`WalletApp::reset_app`](crate::app::WalletApp::reset_app)). Also the status before the
     /// first load.
+    Unreadable,
+}
+
 /// The database and secure storage, and whether the stored data can be read.
 ///
 /// The database is open exactly while the status is [`StorageStatus::Ready`].
+pub(crate) struct Storage {
+    working_dir: PathBuf,
+    secure_storage: SecureStorage,
     /// `Some` exactly while `status` is [`StorageStatus::Ready`]; only
     /// [`set_database`](Self::set_database) changes either.
+    database: Option<Database>,
+    status: Published<StorageStatus>,
+}
+
+impl Storage {
     /// Storage under `working_dir`, [`StorageStatus::Unreadable`] until a database is
     /// [`attach`](Self::attach)ed.
+    pub(crate) fn new(working_dir: PathBuf, secure_storage: SecureStorage) -> Self {
+        Self {
+            working_dir,
+            secure_storage,
+            database: None,
+            status: Published::new(StorageStatus::Unreadable),
+        }
+    }
+
     /// Replays the latest value.
+    pub(crate) fn status(&self) -> PublishedObservable<StorageStatus> {
+        self.status.observable()
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.database.is_some()
+    }
+
     /// The open database; [`WalletError::StorageUnreadable`] unless the status is
     /// [`StorageStatus::Ready`].
+    pub(crate) fn database(&mut self) -> Result<&mut Database, WalletError> {
+        self.database.as_mut().ok_or(WalletError::StorageUnreadable)
+    }
+
     /// Opens the database (see [`open_database`]) without making it the open one: the caller
     /// loads from it, then [`attach`](Self::attach)es it. Dropped instead, it closes with
     /// nothing changed.
+    pub(crate) async fn open(&mut self) -> Result<Database, WalletError> {
+        open_database(&self.working_dir, &mut self.secure_storage).await
+    }
+
     /// Makes `database` the open one: the status becomes [`StorageStatus::Ready`].
+    pub(crate) fn attach(&mut self, database: Database) {
+        self.set_database(Some(database));
+    }
+
     /// Wipes secure storage and the database, and leaves the storage closed, for a later
     /// [`open`](Self::open) to start again on a new, empty database. Irreversible.
     ///
@@ -42,9 +86,32 @@ use zeroize::Zeroizing;
     /// cleared every byte of the database is unreadable, even if deleting the files then fails.
     /// A failure to clear it changes nothing; a failure after it leaves the storage closed, and a
     /// later wipe finishes the job.
+    pub(crate) async fn wipe(&mut self) -> Result<(), WalletError> {
+        self.secure_storage.clear().await?;
+        if let Some(database) = self.set_database(None) {
             // The files go next whether or not the connection closes cleanly.
+            if let Err(error) = database.close().await {
+                log::error!("Closing the database for a wipe failed: {error}");
+            }
+        }
+        Database::delete_files(&self.working_dir).await
+    }
+
     /// Replaces the database and publishes the status that goes with it; returns the one it
     /// replaces.
+    fn set_database(&mut self, database: Option<Database>) -> Option<Database> {
+        let status = match database {
+            Some(_) => StorageStatus::Ready,
+            None => StorageStatus::Unreadable,
+        };
+        let previous = std::mem::replace(&mut self.database, database);
+        if self.status.value() != status {
+            self.status.set(status);
+        }
+        previous
+    }
+}
+
 /// Opens the database under `working_dir` with the key secure storage keeps for it.
 ///
 /// With no database yet, this is a fresh install: a new key is stored, replacing any an earlier
@@ -56,6 +123,28 @@ use zeroize::Zeroizing;
 /// A database whose key is missing, malformed, or does not open it is an error, never a fresh
 /// install: nothing is changed, so the data stays for a retry, or for a reset that only the user
 /// decides on.
+async fn open_database(
+    working_dir: &Path,
+    secure_storage: &mut SecureStorage,
+) -> Result<Database, WalletError> {
+    if !Database::exists(working_dir)? {
+        log::info!("No database yet: creating one under a new key");
+        let key = DatabaseKey::generate();
+        secure_storage.write_key(key.as_bytes().to_vec()).await?;
+        return Database::open(working_dir, &key).await;
+    }
+
+    let stored = Zeroizing::new(
+        secure_storage
+            .read_key()
+            .await?
+            .ok_or(WalletError::DatabaseKeyMissing)?,
+    );
+    let key =
+        DatabaseKey::from_bytes(&stored).ok_or(WalletError::DatabaseKeyMalformed(stored.len()))?;
+    Database::open(working_dir, &key).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,36 +6,6 @@ use sea_orm::{
 };
 use std::path::Path;
 
-#[derive(Error, Debug)]
-pub enum RepositoryError {
-    #[error("Database error: {0}")]
-    DBError(#[from] sea_orm::DbErr),
-
-    #[error("IO error: {0}")]
-    IOError(#[from] std::io::Error),
-
-    #[error("Working path is not valid UTF-8: {0}")]
-    InvalidWorkingPath(PathBuf),
-}
-
-pub trait Repository {
-    fn read_unique<T>(&self) -> impl Future<Output = Result<T::Model, RepositoryError>> + Send
-    where
-        T: EntityTrait,
-        T::Model: IntoActiveModel<T::ActiveModel> + Default,
-        T::ActiveModel: Send,
-        <T::PrimaryKey as PrimaryKeyTrait>::ValueType: From<u8>;
-
-    fn write_unique<T>(
-        &mut self,
-        model: T::Model,
-    ) -> impl Future<Output = Result<(), RepositoryError>> + Send
-    where
-        T: EntityTrait,
-        T::Model: IntoActiveModel<T::ActiveModel>,
-        T::ActiveModel: Send;
-}
-
 /// The SQLite database, encrypted as a whole by SQLCipher.
 ///
 /// Every page of the file is encrypted and authenticated under a [`DatabaseKey`] that only this
@@ -47,6 +17,9 @@ pub trait Repository {
 /// and [`write_unique`](Self::write_unique).
 pub struct Database {
     connection: DatabaseConnection,
+    /// Makes every write fail, for tests.
+    #[cfg(test)]
+    pub(crate) fail_writes: bool,
 }
 
 const DB_NAME: &str = "wallet.db";
@@ -55,40 +28,32 @@ const DB_NAME: &str = "wallet.db";
 const DB_FILE_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
 impl Database {
-    pub(crate) fn exists(working_path: &Path) -> Result<bool, RepositoryError> {
-        Ok(working_path.join(DB_NAME).try_exists()?)
+    /// Whether `<working_dir>/wallet.db` exists. An error, such as a directory that cannot be
+    /// read, is returned rather than taken for "no database".
+    pub(crate) fn exists(working_dir: &Path) -> Result<bool, WalletError> {
+        Ok(working_dir.join(DB_NAME).try_exists()?)
     }
 
     /// Opens (or creates) `<working_dir>/wallet.db` under `key` and syncs the schema.
     ///
     /// SQLCipher reads the key only when the first page is read, which the schema sync does, so a
     /// wrong key, or a file that is not this database, fails here rather than on a later query.
-    pub(crate) async fn open(
-        working_path: &Path,
-        key: &DatabaseKey,
-    ) -> Result<Self, RepositoryError> {
-        std::fs::create_dir_all(working_path)?;
-        let db_path = working_path.join(DB_NAME);
+    pub(crate) async fn open(working_dir: &Path, key: &DatabaseKey) -> Result<Self, WalletError> {
+        std::fs::create_dir_all(working_dir)?;
+        let db_path = working_dir.join(DB_NAME);
         let db_path = db_path
             .to_str()
-            .ok_or_else(|| RepositoryError::InvalidWorkingPath(db_path.clone()))?;
-        let connection = Database::connect(format!("sqlite://{db_path}?mode=rwc"), Some(key))
-            .await
-            .inspect_err(|error| log::error!("The database cannot be opened: {error}"))?;
-        Ok(Self { connection })
+            .ok_or_else(|| WalletError::InvalidWorkingDir(working_dir.to_owned()))?;
+        Self::connect(format!("sqlite://{db_path}?mode=rwc"), Some(key)).await
     }
 
     /// In-memory database for tests, unencrypted.
     #[cfg(test)]
-    pub(crate) async fn new_memory_db() -> Result<Self, RepositoryError> {
-        let connection = Database::connect("sqlite::memory:".to_owned(), None).await?;
-        Ok(Self { connection })
+    pub(crate) async fn new_memory_db() -> Result<Self, WalletError> {
+        Self::connect("sqlite::memory:".to_owned(), None).await
     }
 
-    async fn connect(
-        db_url: String,
-        key: Option<&DatabaseKey>,
-    ) -> Result<DatabaseConnection, RepositoryError> {
+    async fn connect(db_url: String, key: Option<&DatabaseKey>) -> Result<Self, WalletError> {
         let mut opt = ConnectOptions::new(db_url);
         // Off: the statements would land in the log, and the key pragma is one of them.
         opt.sqlx_logging(false);
@@ -108,65 +73,57 @@ impl Database {
             .await?;
         log::info!("Database connected");
 
-        Ok(connection)
+        Ok(Self {
+            connection,
+            #[cfg(test)]
+            fail_writes: false,
+        })
     }
 
     /// Closes the connection, so the files can be deleted.
-    pub(crate) async fn close(self) -> Result<(), RepositoryError> {
-        self.connection.close().await?;
-        Ok(())
+    pub(crate) async fn close(self) -> Result<(), WalletError> {
+        Ok(self.connection.close().await?)
     }
 
-    pub(crate) async fn delete_files(working_path: &Path) -> Result<(), RepositoryError> {
+    /// Deletes `<working_dir>/wallet.db` together with its sidecar files. Files already absent
+    /// are no error.
+    pub(crate) async fn delete_files(working_dir: &Path) -> Result<(), WalletError> {
         log::warn!("Deleting the database files");
         for suffix in DB_FILE_SUFFIXES {
-            let path = working_path.join(format!("{DB_NAME}{suffix}"));
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    log::error!("Failed to delete {}: {error}", path.display());
+            match tokio::fs::remove_file(working_dir.join(format!("{DB_NAME}{suffix}"))).await {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(error.into());
                 }
+                _ => {}
             }
         }
         Ok(())
     }
-}
 
     /// Reads the single row of `T`, or `T::Model::default()` if absent.
-fn sqlcipher_key_pragma(key: &DatabaseKey) -> String {
-    let mut pragma = String::with_capacity(5 + 2 * key.as_bytes().len());
-    pragma.push_str("\"x'");
-    for byte in key.as_bytes() {
-        pragma.push(char::from_digit(u32::from(byte >> 4), 16).unwrap());
-        pragma.push(char::from_digit(u32::from(byte & 0xf), 16).unwrap());
-    }
-    pragma.push_str("'\"");
-    pragma
-}
-
-impl Repository for Database {
-    async fn read_unique<T>(&self) -> Result<T::Model, RepositoryError>
+    pub(crate) async fn read_unique<T>(&self) -> Result<T::Model, WalletError>
     where
         T: EntityTrait,
-        T::Model: IntoActiveModel<T::ActiveModel> + Default,
-        T::ActiveModel: Send,
+        T::Model: Default,
         <T::PrimaryKey as PrimaryKeyTrait>::ValueType: From<u8>,
     {
-        match T::find_by_id(0).one(&self.connection).await? {
-            Some(model) => Ok(model),
-            None => Ok(T::Model::default()),
-        }
+        Ok(T::find_by_id(0)
+            .one(&self.connection)
+            .await?
+            .unwrap_or_default())
     }
 
     /// Writes the single row of `T`, replacing it whole.
-    async fn write_unique<T>(&mut self, model: T::Model) -> Result<(), RepositoryError>
+    pub(crate) async fn write_unique<T>(&mut self, model: T::Model) -> Result<(), WalletError>
     where
         T: EntityTrait,
         T::Model: IntoActiveModel<T::ActiveModel>,
         T::ActiveModel: Send,
     {
+        #[cfg(test)]
+        if self.fail_writes {
+            return Err(sea_orm::DbErr::Custom("write denied".to_owned()).into());
+        }
         // `INSERT … ON CONFLICT (id) DO UPDATE`, with every column marked as set by `reset_all`,
         // so the update writes them all, not only those that differ from the defaults.
         let on_conflict = OnConflict::columns(T::PrimaryKey::iter().map(|key| key.into_column()))
@@ -181,6 +138,15 @@ impl Repository for Database {
 }
 
 /// The value of SQLCipher's `key` pragma for a raw key: `"x'<64 hex digits>'"`.
+fn sqlcipher_key_pragma(key: &DatabaseKey) -> String {
+    let hex: String = key
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("\"x'{hex}'\"")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

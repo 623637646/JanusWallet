@@ -6,58 +6,20 @@ use thiserror::Error;
 
 /// A secure-storage call the host reports as failed, with the host's message.
 #[derive(Error, Debug)]
-pub enum SecureStorageError {
-    #[error("Read failed: {0}")]
-    ReadFailed(String),
-
-    #[error("Write failed: {0}")]
-    WriteFailed(String),
+#[error("Secure storage failed: {0}")]
+pub struct SecureStorageError(pub String);
 
 /// What a host callback returns.
-    #[error("Clean failed: {0}")]
-    CleanFailed(String),
-}
-
-pub trait SecureStorage {
-    fn write(
-        &mut self,
-        key: String,
-        data: Option<Vec<u8>>,
-    ) -> impl Future<Output = Result<(), SecureStorageError>>;
-
-    fn read(
-        &self,
-        key: String,
-    ) -> impl Future<Output = Result<Option<Vec<u8>>, SecureStorageError>>;
-
-    fn clean(&mut self) -> impl Future<Output = Result<(), SecureStorageError>>;
-}
+pub type SecureStorageFuture<T> = BoxFuture<'static, Result<T, SecureStorageError>>;
 
 /// Secure storage, through callbacks the host (Dart) supplies.
-pub type SecureStorageWriter = Box<
-    dyn Fn(String, Option<Vec<u8>>) -> BoxFuture<'static, Result<(), SecureStorageError>>
-        + Send
-        + Sync,
->;
-
-pub type SecureStorageReader = Box<
-    dyn Fn(String) -> BoxFuture<'static, Result<Option<Vec<u8>>, SecureStorageError>> + Send + Sync,
->;
-
-pub type SecureStorageCleaner =
-    Box<dyn Fn() -> BoxFuture<'static, Result<(), SecureStorageError>> + Send + Sync>;
-
-pub struct HostSecureStorage {
-    writer: SecureStorageWriter,
-    reader: SecureStorageReader,
-    cleaner: SecureStorageCleaner,
+pub struct SecureStorage {
+    read_key: Box<dyn Fn() -> SecureStorageFuture<Option<Vec<u8>>> + Send + Sync>,
+    write_key: Box<dyn Fn(Vec<u8>) -> SecureStorageFuture<()> + Send + Sync>,
+    clear: Box<dyn Fn() -> SecureStorageFuture<()> + Send + Sync>,
 }
 
-impl HostSecureStorage {
-    pub(crate) fn new(
-        writer: SecureStorageWriter,
-        reader: SecureStorageReader,
-        cleaner: SecureStorageCleaner,
+impl SecureStorage {
     /// `read_key` returns the stored database key, `None` if there is none; `write_key` stores
     /// one, replacing any; `clear` deletes everything the app keeps in secure storage.
     ///
@@ -70,39 +32,31 @@ impl HostSecureStorage {
     ///     || Box::pin(async { Ok(()) }),
     /// );
     /// ```
+    pub fn new(
+        read_key: impl Fn() -> SecureStorageFuture<Option<Vec<u8>>> + Send + Sync + 'static,
+        write_key: impl Fn(Vec<u8>) -> SecureStorageFuture<()> + Send + Sync + 'static,
+        clear: impl Fn() -> SecureStorageFuture<()> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            writer,
-            reader,
-            cleaner,
+            read_key: Box::new(read_key),
+            write_key: Box::new(write_key),
+            clear: Box::new(clear),
         }
     }
-}
 
-impl SecureStorage for HostSecureStorage {
-    async fn write(
-        &mut self,
-        key: String,
-        data: Option<Vec<u8>>,
-    ) -> Result<(), SecureStorageError> {
-        log::debug!("Secure storage write: {key}");
-        (self.writer)(key.clone(), data).await.inspect_err(|error| {
-            log::error!("Secure storage write failed for {key}: {error}");
-        })
+    pub(crate) async fn read_key(&self) -> Result<Option<Vec<u8>>, SecureStorageError> {
+        log::debug!("Reading the database key from secure storage");
+        (self.read_key)().await
     }
 
-    async fn read(&self, key: String) -> Result<Option<Vec<u8>>, SecureStorageError> {
-        log::debug!("Secure storage read: {key}");
-        (self.reader)(key.clone()).await.inspect_err(|error| {
-            log::error!("Secure storage read failed for {key}: {error}");
-        })
+    pub(crate) async fn write_key(&mut self, key: Vec<u8>) -> Result<(), SecureStorageError> {
+        log::debug!("Writing the database key to secure storage");
+        (self.write_key)(key).await
     }
 
-    async fn clean(&mut self) -> Result<(), SecureStorageError> {
-        log::warn!("Secure storage clean");
-        (self.cleaner)().await.inspect_err(|error| {
-            log::error!("Secure storage clean failed: {error}");
-        })
+    pub(crate) async fn clear(&mut self) -> Result<(), SecureStorageError> {
+        log::warn!("Clearing secure storage");
+        (self.clear)().await
     }
 }
 
